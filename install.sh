@@ -183,6 +183,7 @@ if [[ $WITH_PG -eq 1 ]]; then
 fi
 if [[ $WITH_PHP -eq 1 ]]; then
   info "Устанавливаю PHP-FPM 8.3"
+  # shellcheck source=/dev/null
   if . /etc/os-release && [[ "${ID:-}" == "ubuntu" ]]; then
     apt_install software-properties-common >/dev/null
     add-apt-repository -y ppa:ondrej/php >/dev/null 2>&1 || warn "не удалось подключить ppa:ondrej/php"
