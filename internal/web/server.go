@@ -69,7 +69,7 @@ func New(cfg *config.Config, st *store.Store, ui fs.FS) (*App, error) {
 	a := &App{
 		Cfg: cfg, Store: st, Run: run, Jobs: jobs.New(), UI: ui,
 		Nginx:     &nginx.Manager{Cfg: cfg, Run: run},
-		PHP:       &php.Manager{Cfg: cfg, Run: run},
+		PHP:       &php.Manager{Cfg: cfg, Run: run, SbinDir: sbinDir(cfg)},
 		DB:        &databases.Manager{Run: run, BackupDir: cfg.DataDir + "/backups"},
 		PKI:       pki.New(cfg.DataDir),
 		Mon:       system.NewMonitor(run, []string{"/", cfg.WWWRoot}),
@@ -94,6 +94,14 @@ func New(cfg *config.Config, st *store.Store, ui fs.FS) (*App, error) {
 		a.cidrs = append(a.cidrs, n)
 	}
 	return a, nil
+}
+
+// sbinDir — где искать бинарники php-fpm; в dry-run не проверяется.
+func sbinDir(cfg *config.Config) string {
+	if cfg.DryRun {
+		return ""
+	}
+	return "/usr/sbin"
 }
 
 // ---------- helpers ----------
@@ -357,6 +365,7 @@ func (a *App) Handler() http.Handler {
 	r("GET /api/php", lvlAny, a.handlePHPVersions)
 	r("POST /api/php/{ver}/install", lvlWrite, a.handlePHPInstall)
 	r("GET /api/php/{ver}/modules", lvlAny, a.handlePHPModules)
+	r("POST /api/php/{ver}/upgrade", lvlWrite, a.handlePHPUpgrade)
 	r("POST /api/php/{ver}/modules/{name}/{action}", lvlWrite, a.handlePHPModuleAction)
 	r("GET /api/php/{ver}/ini", lvlAny, a.handlePHPIniGet)
 	r("PUT /api/php/{ver}/ini", lvlWrite, a.handlePHPIniPut)

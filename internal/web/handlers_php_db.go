@@ -32,6 +32,17 @@ func (a *App) handlePHPInstall(w http.ResponseWriter, r *http.Request) {
 	a.jobResp(w, j.ID)
 }
 
+func (a *App) handlePHPUpgrade(w http.ResponseWriter, r *http.Request) {
+	ver := r.PathValue("ver")
+	if !php.VerRe.MatchString(ver) {
+		fail(w, 400, "некорректная версия")
+		return
+	}
+	j := a.Jobs.Start("Обновление пакетов PHP "+ver, func(ctx context.Context, w io.Writer) error { return a.PHP.Upgrade(ctx, w, ver) })
+	a.audit(r, "php.upgrade", ver)
+	a.jobResp(w, j.ID)
+}
+
 func (a *App) handlePHPModules(w http.ResponseWriter, r *http.Request) {
 	mods, err := a.PHP.Modules(r.Context(), r.PathValue("ver"))
 	if err != nil {

@@ -163,14 +163,16 @@ func (m *Monitor) Services(ctx context.Context, candidates []string) []ServiceSt
 	if !execx.Exists("systemctl") {
 		return out
 	}
-	for _, n := range candidates {
-		if !ValidService(n) {
+	seenMaria := false
+	for _, n := range candidates { // список отсортирован: mariadb идёт раньше mysql
+		if !ValidService(n) || (n == "mysql" && seenMaria) { // mysql — псевдоним службы mariadb
 			continue
 		}
 		load, err := m.run.Query(ctx, "systemctl", "show", "-p", "LoadState", "--value", n+".service")
 		if err != nil || strings.TrimSpace(load) != "loaded" {
 			continue
 		}
+		seenMaria = seenMaria || n == "mariadb"
 		act, _ := m.run.Query(ctx, "systemctl", "is-active", n+".service")
 		out = append(out, ServiceStatus{Name: n, Active: strings.TrimSpace(act)})
 	}

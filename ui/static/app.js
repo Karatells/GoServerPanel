@@ -1,5 +1,5 @@
 'use strict';
-// GoServerPanel — SPA без внешних зависимостей. Весь вывод строится через DOM-API (без innerHTML) — защита от XSS.
+// GoServerPanel — SPA без внешних зависимостей. Весь вывод строится через DOM-API (без innerHTML для данных) — защита от XSS.
 
 const $app = document.getElementById('app');
 let ME = null;
@@ -37,15 +37,17 @@ async function api(method, path, body) {
 }
 
 function toast(msg, isErr) {
-  const t = h('div', { class: 'toast', style: isErr ? 'border-color:var(--err);color:var(--err)' : '' }, msg);
-  document.body.append(t);
-  setTimeout(() => t.remove(), isErr ? 6000 : 2500);
+  const t = h('div', { class: 'toast' + (isErr ? ' err' : ''), role: 'status' }, msg);
+  let box = document.querySelector('.toasts');
+  if (!box) { box = h('div', { class: 'toasts' }); document.body.append(box); }
+  box.append(t);
+  setTimeout(() => t.remove(), isErr ? 7000 : 2500);
 }
 const guard = fn => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message, true); } };
 
 function modal(title, body, buttons, wide) {
   const err = h('div', { class: 'err-box', style: 'display:none' });
-  const close = () => ov.remove();
+  const sticky = !!(buttons && buttons.some(x => x.sticky));
   const foot = h('div', { class: 'foot' }, (buttons || [{ label: 'Закрыть' }]).map(b =>
     h('button', {
       class: b.primary ? 'primary' : '', onclick: async ev => {
@@ -56,19 +58,37 @@ function modal(title, body, buttons, wide) {
         finally { ev.target.disabled = false; }
       }
     }, b.label)));
-  const ov = h('div', { class: 'overlay' }, h('div', { class: 'modal' + (wide ? ' wide' : '') }, h('h2', {}, title), err, body, foot));
-  ov.addEventListener('mousedown', e => { if (e.target === ov && !b_keep(buttons)) close(); });
+  const ov = h('div', { class: 'overlay' }, h('div', { class: 'modal' + (wide ? ' wide' : ''), role: 'dialog' }, h('h2', {}, title), err, body, foot));
+  const close = () => ov.remove();
+  ov.addEventListener('mousedown', e => { if (e.target === ov && !sticky) close(); });
+  ov.addEventListener('keydown', e => { if (e.key === 'Escape' && !sticky) close(); });
   document.body.append(ov);
+  const first = ov.querySelector('input:not([type=checkbox]):not([type=file]), textarea, select');
+  if (first) first.focus(); else foot.lastElementChild.focus();
   return { close, el: ov };
 }
-const b_keep = b => !!(b && b.some(x => x.sticky));
 
-function field(label, input) { return h('label', { class: 'f' }, h('span', {}, label), input); }
-function check(label, checked) { const i = h('input', { type: 'checkbox', checked }); return { el: h('label', { class: 'c' }, i, label), get: () => i.checked }; }
-
+function field(label, input, hint) { return h('label', { class: 'f' }, h('span', {}, label), input, hint ? h('small', { class: 'muted' }, hint) : null); }
+function check(label, checked) { const i = h('input', { type: 'checkbox', checked }); return { el: h('label', { class: 'c' }, i, label), get: () => i.checked, input: i }; }
 function confirmBox(text, onYes, label = 'Удалить') {
   modal('Подтвердите действие', h('p', {}, text), [{ label: 'Отмена' }, { label, primary: true, onclick: onYes }]);
 }
+const badge = (text, kind, title) => h('span', { class: 'badge' + (kind ? ' ' + kind : ''), title }, text);
+const pageHead = (title, sub, ...actions) => h('div', { class: 'page-h' },
+  h('div', {}, h('h1', {}, title), sub ? h('div', { class: 'muted' }, sub) : null),
+  h('div', { class: 'row' }, actions));
+const empty = (ic, title, text, ...actions) => h('div', { class: 'card empty' }, icon(ic, 36), h('h2', {}, title), h('p', { class: 'muted' }, text), h('div', { class: 'row center' }, actions));
+// переключатель вкладок: items = [[ключ, подпись, счётчик?]]
+function segmented(items, active, onPick) {
+  return h('div', { class: 'seg' }, items.map(([k, l, n]) => h('button', { class: k === active ? 'on' : '', 'data-key': k, onclick: () => onPick(k) }, l, n ? h('span', { class: 'count' }, n) : null)));
+}
+const actionsCell = (...btns) => h('td', { class: 'actions' }, h('div', { class: 'row end' }, btns));
+function table(head, rows, emptyText) {
+  return h('div', { class: 'table-wrap' }, h('table', {},
+    head ? h('thead', {}, h('tr', {}, head.map(x => h('th', {}, x)))) : null,
+    h('tbody', {}, rows.length ? rows : h('tr', {}, h('td', { colspan: head ? head.length : 4, class: 'muted' }, emptyText || 'Пусто')))));
+}
+const wsURL = p => (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + p;
 
 // Лог фоновой задачи (WebSocket с запасным опросом)
 function jobModal(jobId, title, onDone) {
@@ -103,18 +123,19 @@ function jobModal(jobId, title, onDone) {
   m.el.remove = () => { closed = true; try { ws.close(); } catch (e) { /* */ } origRemove(); done(); };
 }
 
-// ---------- каркас ----------
-const PAGES = [
-  ['dashboard', 'Дашборд', pageDashboard, 'dashboard'],
-  ['sites', 'Веб-сайты', pageSites, 'globe'],
-  ['cms', 'Автоустановка CMS', pageCMS, 'package'],
-  ['php', 'PHP & Модули', pagePHP, 'code'],
-  ['db', 'Базы данных', pageDB, 'database'],
-  ['pki', 'SSL / PKI', pagePKI, 'shield'],
-  ['terminal', 'Терминал', pageTerminal, 'terminal'],
-  ['files', 'Файловый менеджер', pageFiles, 'folder'],
-  ['settings', 'Настройки', pageSettings, 'sliders'],
+// ---------- каркас и навигация ----------
+// Разделы — в верхней строке (на телефоне — в нижней), подразделы — вкладками внутри раздела.
+const NAV = [
+  { id: 'dashboard', label: 'Обзор', icon: 'dashboard', tabs: [['dashboard', 'Обзор', pageDashboard]] },
+  { id: 'sites', label: 'Сайты', icon: 'globe', tabs: [['sites', 'Мои сайты', pageSites], ['cms', 'Установить CMS', pageCMS]] },
+  { id: 'php', label: 'PHP', icon: 'code', tabs: [['php', 'PHP', pagePHP]] },
+  { id: 'db', label: 'Базы', icon: 'database', tabs: [['db', 'Базы данных', pageDB]] },
+  { id: 'pki', label: 'SSL', icon: 'shield', tabs: [['pki', 'SSL / PKI', pagePKI]] },
+  { id: 'files', label: 'Файлы', icon: 'folder', admin: true, tabs: [['files', 'Файлы', pageFiles]] },
+  { id: 'terminal', label: 'Терминал', icon: 'terminal', admin: true, tabs: [['terminal', 'Терминал', pageTerminal]] },
+  { id: 'settings', label: 'Настройки', icon: 'sliders', tabs: [['settings', 'Настройки', pageSettings]] },
 ];
+const SETTINGS = [['profile', 'Профиль'], ['updates', 'Обновления', true], ['gate', 'Аккаунты сайтов', true], ['users', 'Пользователи', true], ['audit', 'Журнал', true]];
 
 // Иконки (статические SVG-пути, 24×24, stroke)
 const ICONS = {
@@ -130,6 +151,7 @@ const ICONS = {
   moon: '<path d="M21 12.8A9 9 0 1111.2 3a7 7 0 009.8 9.8z"/>',
   logout: '<path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4M16 17l5-5-5-5M21 12H9"/>',
   server: '<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>',
 };
 function icon(name, size = 18) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -142,37 +164,90 @@ function icon(name, size = 18) {
 
 function theme() {
   const t = localStorage.getItem('theme');
-  if (t) document.documentElement.dataset.theme = t;
-  else document.documentElement.dataset.theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  document.documentElement.dataset.theme = t || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
 }
 theme();
 
+const isAdmin = () => ME.user.role === 'admin';
+const route = () => { const [page, sub] = (location.hash.slice(1) || 'dashboard').split('/'); return { page, sub }; };
+const goTo = hash => { if (location.hash === '#' + hash) renderShell(); else location.hash = hash; };
+
 function renderShell() {
-  const cur = (location.hash.slice(1) || 'dashboard');
-  const nav = h('nav', { class: 'nav' }, PAGES.filter(p => ME.user.role === 'admin' || !['terminal', 'files'].includes(p[0])).map(p =>
-    h('a', { href: '#' + p[0], class: p[0] === cur ? 'active' : '' }, icon(p[3]), h('span', {}, p[1]))));
+  const { page: cur, sub } = route();
+  const visible = NAV.filter(s => !s.admin || isAdmin());
+  const section = visible.find(s => s.tabs.some(t => t[0] === cur)) || visible[0];
+  const tab = section.tabs.find(t => t[0] === cur) || section.tabs[0];
   const main = h('main', { class: 'main' });
-  const toggleTheme = () => { const t = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; localStorage.setItem('theme', t); theme(); };
+  const toggleTheme = () => { localStorage.setItem('theme', document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); theme(); };
   const logout = async () => { try { await api('POST', '/logout'); } catch (e) { /* */ } ME = null; renderLogin(); };
-  $app.replaceChildren(h('div', { class: 'layout' },
-    h('aside', { class: 'side' },
-      h('div', { class: 'brand' }, h('div', { class: 'logo' }, icon('server', 18)), h('div', {}, h('div', { class: 'brand-name' }, 'Go', h('span', {}, 'ServerPanel')), ME.version ? h('div', { class: 'muted small' }, 'v' + ME.version) : null)),
-      nav, h('div', { class: 'grow' }),
-      h('div', { class: 'user' },
-        h('div', { class: 'avatar' }, (ME.user.username[0] || '?').toUpperCase()),
-        h('div', { class: 'user-info' }, h('div', { class: 'user-name' }, ME.user.username),
-          h('div', { class: 'user-role' }, ME.user.role, ME.dry_run ? h('span', { class: 'chip warn' }, 'dry-run') : null)),
-        h('button', { class: 'iconbtn', title: 'Сменить тему', onclick: toggleTheme }, icon('moon', 16)),
-        h('button', { class: 'iconbtn', title: 'Выйти', onclick: logout }, icon('logout', 16)))),
-    main));
-  const page = PAGES.find(p => p[0] === cur) || PAGES[0];
+  const link = (s, cls) => h('a', { href: '#' + s.tabs[0][0], class: cls + (s === section ? ' active' : ''), 'data-nav': s.id }, icon(s.icon), h('span', {}, s.label));
   cleanups.forEach(f => { try { f(); } catch (e) { /* */ } }); cleanups = [];
-  Promise.resolve(page[2](main)).catch(e => { main.replaceChildren(h('div', { class: 'err-box' }, e.message)); });
+  document.querySelectorAll('.overlay.palette').forEach(e => e.remove());
+  $app.replaceChildren(
+    h('header', { class: 'top' },
+      h('a', { class: 'brand', href: '#dashboard', title: ME.version ? 'GoServerPanel v' + ME.version : '' }, h('span', { class: 'logo' }, icon('server', 17)), h('span', { class: 'brand-name' }, 'Go', h('b', {}, 'ServerPanel'))),
+      h('nav', { class: 'topnav' }, visible.filter(s => s.id !== 'settings').map(s => link(s, 'item'))),
+      h('div', { class: 'tools' },
+        ME.dry_run ? badge('dry-run', 'warn') : null,
+        h('button', { class: 'search', title: 'Быстрый переход (Ctrl+K)', onclick: openPalette }, icon('search', 15), h('span', {}, 'Поиск'), h('kbd', {}, 'Ctrl K')),
+        h('a', { class: 'iconbtn' + (section.id === 'settings' ? ' active' : ''), href: '#settings', title: 'Настройки' }, icon('sliders', 17)),
+        h('button', { class: 'iconbtn', title: 'Сменить тему', onclick: toggleTheme }, icon('moon', 17)),
+        h('button', { class: 'iconbtn', title: 'Выйти (' + ME.user.username + ')', onclick: logout }, icon('logout', 17)))),
+    section.tabs.length > 1 ? h('div', { class: 'subnav' }, section.tabs.map(t => h('a', { href: '#' + t[0], class: t === tab ? 'active' : '' }, t[1]))) : '',
+    main,
+    h('nav', { class: 'bottomnav' }, visible.filter(s => s.id !== 'settings').map(s => link(s, 'item'))));
+  document.title = tab[1] + ' — GoServerPanel';
+  Promise.resolve(tab[2](main, sub)).catch(e => { main.replaceChildren(h('div', { class: 'err-box' }, e.message)); });
 }
-window.addEventListener('hashchange', () => { if (ME) renderShell(); });
+window.addEventListener('hashchange', () => { if (ME) { document.querySelectorAll('.overlay').forEach(e => e.remove()); renderShell(); } });
+
+// Быстрый переход: страницы, сайты и частые действия
+async function openPalette() {
+  if (!ME || document.querySelector('.overlay.palette')) return;
+  const items = [];
+  const add = (label, hint, run) => items.push({ label, hint, run });
+  if (isAdmin()) add('Добавить сайт', 'действие', () => siteForm(null, () => goTo('sites')));
+  for (const s of NAV) if (!s.admin || isAdmin()) for (const t of s.tabs) add(t[1], 'раздел', () => goTo(t[0]));
+  for (const [k, l, adm] of SETTINGS) if (!adm || isAdmin()) add('Настройки: ' + l, 'раздел', () => goTo('settings/' + k));
+  const input = h('input', { placeholder: 'Куда перейти? Раздел, сайт или действие…', 'aria-label': 'Быстрый переход' });
+  const list = h('div', { class: 'palette-list' });
+  let found = [], sel = 0;
+  const ov = h('div', { class: 'overlay palette' }, h('div', { class: 'modal' }, input, list));
+  const pick = i => { if (!found[i]) return; ov.remove(); found[i].run(); };
+  const draw = () => {
+    const q = input.value.trim().toLowerCase();
+    found = items.filter(x => (x.label + ' ' + x.hint).toLowerCase().includes(q)).slice(0, 40);
+    sel = Math.min(sel, Math.max(0, found.length - 1));
+    list.replaceChildren(...found.map((x, i) => h('button', { class: i === sel ? 'on' : '', onclick: () => pick(i) }, h('span', {}, x.label), h('span', { class: 'muted small' }, x.hint))));
+    list.querySelector('.on')?.scrollIntoView({ block: 'nearest' });
+    if (!found.length) list.replaceChildren(h('div', { class: 'muted pad' }, 'Ничего не найдено'));
+  };
+  input.addEventListener('input', () => { sel = 0; draw(); });
+  ov.addEventListener('keydown', e => {
+    if (e.key === 'Escape') ov.remove();
+    else if (e.key === 'ArrowDown') { e.preventDefault(); sel = (sel + 1) % Math.max(1, found.length); draw(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); sel = (sel - 1 + found.length) % Math.max(1, found.length); draw(); }
+    else if (e.key === 'Enter') { e.preventDefault(); pick(sel); }
+  });
+  ov.addEventListener('mousedown', e => { if (e.target === ov) ov.remove(); });
+  document.body.append(ov); draw(); input.focus();
+  try {
+    for (const s of await api('GET', '/sites')) {
+      if (isAdmin()) add('Изменить ' + s.domain, 'сайт', () => siteForm(s, () => goTo('sites')));
+      add('Логи ' + s.domain, 'сайт', () => siteLogs(s));
+      add('Открыть ' + s.domain, 'в новой вкладке', () => window.open(siteURL(s), '_blank', 'noopener'));
+    }
+    draw();
+  } catch (e) { /* без списка сайтов поиск всё равно работает */ }
+}
+document.addEventListener('keydown', e => {
+  const inTerm = e.target.closest && e.target.closest('.term, .xterm');
+  if ((e.ctrlKey || e.metaKey) && e.code === 'KeyK' && !inTerm && ME) { e.preventDefault(); openPalette(); }
+});
 
 function renderLogin(needTotp) {
   cleanups.forEach(f => f()); cleanups = [];
+  document.querySelectorAll('.overlay').forEach(e => e.remove());
   const err = h('div', { class: 'err-box', style: 'display:none' });
   const u = h('input', { autocomplete: 'username', autofocus: true });
   const p = h('input', { type: 'password', autocomplete: 'current-password' });
@@ -188,9 +263,9 @@ function renderLogin(needTotp) {
       err.textContent = e.message; err.style.display = 'block';
     }
   };
-  $app.replaceChildren(h('div', { class: 'card login' }, h('h1', {}, 'GoServerPanel'), err,
+  $app.replaceChildren(h('div', { class: 'card login' }, h('span', { class: 'logo big-logo' }, icon('server', 24)), h('h1', {}, 'GoServerPanel'), err,
     field('Логин', u), field('Пароль', p), tf,
-    h('button', { class: 'primary', style: 'width:100%', onclick: go }, 'Войти')));
+    h('button', { class: 'primary wide-btn', onclick: go }, 'Войти')));
   for (const i of [u, p, t]) i.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
 }
 
@@ -198,7 +273,6 @@ async function boot() {
   try { ME = await api('GET', '/me'); } catch (e) { return renderLogin(); }
   renderShell();
 }
-
 
 // ---------- Обновления панели ----------
 // После перезапуска панель недоступна несколько секунд: ждём, пока /api/me снова ответит, и перезагружаем страницу.
@@ -238,7 +312,7 @@ function updateCard(main) {
     if (i.checked_at && new Date(i.checked_at).getFullYear() > 2000) rows.push(h('p', { class: 'muted small' }, 'Проверено: ' + fmtDate(i.checked_at)));
     const btns = [];
     if (i.available) btns.push(h('button', { class: 'primary', disabled: !i.can_apply, onclick: () => startUpdate(i) }, 'Обновить до ' + i.latest));
-    if (i.url) btns.push(h('a', { href: i.url, target: '_blank', rel: 'noopener noreferrer' }, h('button', {}, 'Страница релиза')));
+    if (i.url) btns.push(h('a', { class: 'btn', href: i.url, target: '_blank', rel: 'noopener noreferrer' }, 'Страница релиза'));
     if (i.has_backup) btns.push(h('button', { class: 'danger', onclick: () => confirmBox('Вернуться к предыдущей версии? Панель перезапустится.', async () => { await api('POST', '/update/rollback'); waitRestart(); }, 'Откатить') }, 'Откатить на предыдущую'));
     if (btns.length) rows.push(h('div', { class: 'row' }, btns));
     card.replaceChildren(...rows);
@@ -254,151 +328,179 @@ async function updateBanner(holder) {
     const i = await api('GET', '/update');
     if (!i.available) return;
     holder.replaceChildren(h('div', { class: 'banner' }, h('div', {}, h('b', {}, 'Доступна новая версия ' + i.latest), h('span', { class: 'muted' }, ' (у вас ' + i.current + ')')),
-      h('div', { class: 'row' }, h('button', { class: 'primary sm', disabled: !i.can_apply, onclick: () => startUpdate(i) }, 'Обновить'), h('a', { href: '#settings' }, h('button', { class: 'sm' }, 'Подробнее')))));
+      h('div', { class: 'row' }, h('button', { class: 'primary sm', disabled: !i.can_apply, onclick: () => startUpdate(i) }, 'Обновить'), h('a', { class: 'btn sm', href: '#settings/updates' }, 'Подробнее'))));
   } catch (e) { /* не критично */ }
 }
 
-// ---------- Дашборд ----------
+// ---------- Обзор ----------
 async function pageDashboard(main) {
-  const cpu = h('div'), mem = h('div'), disks = h('div'), info = h('div', { class: 'muted small' });
-  const svc = h('tbody'), ubar = h('div');
+  const stats = h('div', { class: 'grid stats' }), info = h('span', { class: 'muted small' });
+  const svc = h('div'), ubar = h('div');
   updateBanner(ubar);
-  main.append(h('h1', {}, 'Дашборд'), ubar,
-    h('div', { class: 'grid' },
-      h('div', { class: 'card' }, h('h2', {}, 'Процессор'), cpu),
-      h('div', { class: 'card' }, h('h2', {}, 'Память'), mem),
-      h('div', { class: 'card' }, h('h2', {}, 'Диски'), disks)),
-    h('div', { class: 'card' }, h('div', { class: 'row sp' }, h('h2', {}, 'Службы'), info),
-      h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Служба'), h('th', {}, 'Статус'), h('th', {}, ''))), svc)));
-  const bar = (v, label) => h('div', {}, h('div', { class: 'big' }, label), h('div', { class: 'bar' }, h('i', { class: v > 90 ? 'crit' : v > 75 ? 'hi' : '', style: 'width:' + Math.min(100, v).toFixed(0) + '%' })));
+  main.append(pageHead('Обзор', null,
+    isAdmin() ? h('button', { class: 'primary', onclick: () => siteForm(null, () => goTo('sites')) }, '+ Добавить сайт') : null,
+    h('a', { class: 'btn', href: '#cms' }, 'Установить CMS')), ubar, stats,
+    h('div', { class: 'card' }, h('div', { class: 'row sp' }, h('h2', {}, 'Службы'), info), svc));
+  const meter = (title, pct, big, note) => h('div', { class: 'card' }, h('h2', {}, title), h('div', { class: 'big' }, big),
+    h('div', { class: 'bar' }, h('i', { class: pct > 90 ? 'crit' : pct > 75 ? 'hi' : '', style: 'width:' + Math.min(100, pct).toFixed(0) + '%' })), h('div', { class: 'muted small' }, note));
   const draw = s => {
-    cpu.replaceChildren(bar(s.cpu, s.cpu.toFixed(0) + ' %'), h('div', { class: 'muted small' }, 'Load: ' + s.load.map(x => x.toFixed(2)).join(' / ')));
     const mp = s.mem_total ? s.mem_used / s.mem_total * 100 : 0;
-    mem.replaceChildren(bar(mp, mp.toFixed(0) + ' %'), h('div', { class: 'muted small' }, fmtBytes(s.mem_used) + ' из ' + fmtBytes(s.mem_total) + (s.swap_total ? ' · swap ' + fmtBytes(s.swap_used) : '')));
-    disks.replaceChildren(...(s.disks || []).map(d => { const p = d.total ? d.used / d.total * 100 : 0; return h('div', {}, h('div', { class: 'row sp small' }, h('span', { class: 'mono' }, d.path), h('span', {}, fmtBytes(d.used) + ' / ' + fmtBytes(d.total))), h('div', { class: 'bar' }, h('i', { class: p > 90 ? 'crit' : p > 75 ? 'hi' : '', style: 'width:' + p.toFixed(0) + '%' }))); }));
-    info.textContent = s.hostname + ' · uptime ' + fmtUptime(s.uptime);
+    stats.replaceChildren(
+      meter('Процессор', s.cpu, s.cpu.toFixed(0) + ' %', 'Нагрузка: ' + s.load.map(x => x.toFixed(2)).join(' / ')),
+      meter('Память', mp, mp.toFixed(0) + ' %', fmtBytes(s.mem_used) + ' из ' + fmtBytes(s.mem_total) + (s.swap_total ? ' · swap ' + fmtBytes(s.swap_used) : '')),
+      ...(s.disks || []).map(d => { const p = d.total ? d.used / d.total * 100 : 0; return meter('Диск ' + d.path, p, p.toFixed(0) + ' %', fmtBytes(d.used) + ' из ' + fmtBytes(d.total)); }));
+    info.textContent = s.hostname + ' · работает ' + fmtUptime(s.uptime);
   };
-  const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api/ws/stats');
+  const ws = new WebSocket(wsURL('/api/ws/stats'));
   ws.onmessage = e => draw(JSON.parse(e.data));
   cleanups.push(() => ws.close());
+  const act = (s, a) => guard(async () => { await api('POST', `/services/${s.name}/${a}`); toast(s.name + ': готово'); await loadSvc(); });
   const loadSvc = async () => {
     const list = await api('GET', '/services');
-    svc.replaceChildren(...list.map(s => h('tr', {}, h('td', { class: 'mono' }, s.name),
-      h('td', {}, h('span', { class: 'badge ' + (s.active === 'active' ? 'ok' : 'err') }, s.active)),
-      h('td', { class: 'row' }, ['restart', 'reload', 'stop', 'start'].map(a => h('button', { class: 'sm', onclick: guard(async () => { await api('POST', `/services/${s.name}/${a}`); toast(s.name + ': ' + a + ' ✓'); loadSvc(); }) }, a))))));
-    if (!list.length) svc.replaceChildren(h('tr', {}, h('td', { colspan: 3, class: 'muted' }, 'Службы systemd не обнаружены')));
+    svc.replaceChildren(table(null, list.map(s => {
+      const on = s.active === 'active';
+      return h('tr', {}, h('td', {}, h('span', { class: 'dot ' + (on ? 'ok' : 'err') }), h('span', { class: 'mono' }, s.name)), h('td', { class: 'muted' }, on ? 'работает' : s.active),
+        isAdmin() ? actionsCell(
+          on ? h('button', { class: 'sm', onclick: act(s, 'restart') }, 'Перезапустить') : null,
+          on ? h('button', { class: 'sm', title: 'Перечитать конфигурацию без остановки', onclick: act(s, 'reload') }, 'Перечитать конфиг') : null,
+          on ? h('button', { class: 'sm danger', onclick: () => confirmBox('Остановить службу ' + s.name + '?', act(s, 'stop'), 'Остановить') }, 'Остановить')
+            : h('button', { class: 'sm primary', onclick: act(s, 'start') }, 'Запустить')) : h('td'));
+    }), 'Службы systemd не обнаружены'));
   };
   loadSvc().catch(() => { });
   const t = setInterval(() => loadSvc().catch(() => { }), 10000); cleanups.push(() => clearInterval(t));
 }
 
 // ---------- Сайты ----------
+const siteURL = s => (s.cert_id ? 'https://' : 'http://') + s.domain + '/';
+
 async function pageSites(main) {
-  const tbody = h('tbody');
-  const banner = h('div');
+  const banner = h('div'), grid = h('div', { class: 'grid sites' });
+  const search = h('input', { type: 'search', class: 'filter', placeholder: 'Найти сайт…', 'aria-label': 'Найти сайт' });
+  let sites = [];
   api('GET', '/nginx').then(n => {
     if (n.installed) return;
     banner.replaceChildren(h('div', { class: 'banner' }, h('div', {}, h('b', {}, 'nginx не установлен'), h('div', { class: 'muted small' }, 'Без него сайты не будут обслуживаться. Установка займёт около минуты.')),
       h('button', { class: 'primary', onclick: guard(async () => { const r = await api('POST', '/nginx/install'); jobModal(r.job, 'Установка nginx', () => renderShell()); }) }, 'Установить nginx')));
   }).catch(() => { });
-  main.append(banner, h('div', { class: 'row sp page-h' }, h('h1', {}, 'Веб-сайты'), h('div', { class: 'row' },
-    h('button', { onclick: guard(async () => { const r = await api('POST', '/nginx/test'); modal('nginx -t', h('pre', { class: 'log' }, r.output || '(пусто)')); }) }, 'Проверить nginx -t'),
-    h('button', { class: 'primary', onclick: () => siteForm() }, '+ Добавить сайт'))),
-    h('div', { class: 'card' }, h('table', {}, h('thead', {}, h('tr', {}, ['Домен', 'Тип', 'PHP', 'HTTPS', ''].map(x => h('th', {}, x)))), tbody)));
-  const load = async () => {
-    const sites = await api('GET', '/sites');
-    tbody.replaceChildren(...sites.map(s => h('tr', {},
-      h('td', {}, h('b', {}, s.domain), s.aliases?.length ? h('div', { class: 'muted small' }, s.aliases.join(', ')) : null, s.cms ? h('span', { class: 'badge', style: 'margin-left:6px' }, s.cms) : null, s.protected ? h('span', { class: 'badge warn', style: 'margin-left:6px', title: 'Доступ только после входа' }, '🔒 вход') : null),
-      h('td', {}, (s.proxies?.length ? 'proxy' : 'static') + (s.raw_config ? ' · raw' : '')),
-      h('td', {}, s.php_version || '—'),
-      h('td', {}, s.cert_id ? h('span', { class: 'badge ok' }, s.force_https ? 'HTTPS ⇒' : 'HTTPS') : '—'),
-      h('td', { class: 'row' },
-        h('button', { class: 'sm', onclick: () => siteForm(s) }, 'Изменить'),
-        h('button', { class: 'sm', onclick: () => siteConfig(s) }, 'Конфиг'),
-        h('button', { class: 'sm', onclick: () => siteLogs(s) }, 'Логи'),
-        h('button', { class: 'sm danger', onclick: () => confirmSiteDelete(s) }, 'Удалить')))));
-    if (!sites.length) tbody.replaceChildren(h('tr', {}, h('td', { colspan: 5, class: 'muted' }, 'Сайтов пока нет')));
-  };
+  main.append(banner, pageHead('Сайты', null, search,
+    h('button', { onclick: guard(async () => { const r = await api('POST', '/nginx/test'); modal('nginx -t', h('pre', { class: 'log' }, r.output || '(пусто)')); }) }, 'Проверить nginx'),
+    isAdmin() ? h('button', { class: 'primary', onclick: () => siteForm(null, load) }, '+ Добавить сайт') : null), grid);
   function confirmSiteDelete(s) {
     const purge = check('Также удалить файлы сайта', false);
     modal('Удалить ' + s.domain + '?', h('div', {}, h('p', {}, 'Конфигурация nginx будет удалена.'), purge.el),
       [{ label: 'Отмена' }, { label: 'Удалить', primary: true, onclick: async () => { const r = await api('DELETE', '/sites/' + s.id + (purge.get() ? '?purge=1' : '')); if (r.warning) toast(r.warning, true); load(); } }]);
   }
-  async function siteForm(s) {
-    const isNew = !s;
-    s = s || { domain: '', aliases: [], root: '', php_version: '', force_https: false, cert_id: '', proxies: [], redirects: [], cache: true, max_body: '64m' };
-    const [php, pki] = await Promise.all([api('GET', '/php'), api('GET', '/pki')]);
-    const domain = h('input', { value: s.domain, placeholder: 'example.com' });
-    const aliases = h('input', { value: (s.aliases || []).join(', '), placeholder: 'www.example.com, ...' });
-    const root = h('input', { value: s.root, placeholder: 'пусто = /var/www/<домен>/public_html' });
-    const phpSel = h('select', {}, h('option', { value: '' }, 'без PHP'), php.map(v => h('option', { value: v.version, selected: v.version === s.php_version }, 'PHP ' + v.version + (v.installed ? '' : ' (не установлен)'))));
-    const certs = (pki.certs || []).filter(c => !c.revoked);
-    const certSel = h('select', {}, h('option', { value: '' }, 'без HTTPS'), certs.map(c => h('option', { value: c.serial, selected: c.serial === s.cert_id }, c.domain + ' (до ' + new Date(c.not_after).toLocaleDateString('ru-RU') + ')')));
-    const force = check('Принудительно перенаправлять HTTP → HTTPS', s.force_https);
-    const cache = check('Кэширование статики (expires 30d)', s.cache);
-    const prot = check('Защитить входом (общие аккаунты из Настроек)', s.protected);
-    const protNote = h('div', { class: 'muted small', style: 'margin:-4px 0 8px 24px' }, 'Посетитель увидит страницу входа. Аккаунты: Настройки → «Аккаунты для сайтов».');
-    api('GET', '/siteusers').then(l => { if (!l.length) protNote.textContent = '⚠ Пока нет ни одного аккаунта — после включения защиты на сайт никто не войдёт. Создайте их в Настройках → «Аккаунты для сайтов».'; }).catch(() => { });
-    const maxBody = h('input', { value: s.max_body || '64m' });
-    let proxies = JSON.parse(JSON.stringify(s.proxies || [])), redirects = JSON.parse(JSON.stringify(s.redirects || []));
-    const pBox = h('div'), rBox = h('div');
-    const drawP = () => pBox.replaceChildren(...proxies.map((p, i) => h('div', { class: 'sub' },
-      h('div', { class: 'row' }, h('input', { value: p.path, style: 'width:120px', placeholder: '/', oninput: e => p.path = e.target.value }),
-        h('input', { value: (p.upstreams || []).join(', '), style: 'flex:1', placeholder: 'http://127.0.0.1:3000 (несколько через запятую — балансировка)', oninput: e => p.upstreams = e.target.value.split(',').map(x => x.trim()).filter(Boolean) }),
-        h('button', { class: 'sm danger', onclick: () => { proxies.splice(i, 1); drawP(); } }, '✕')),
-      h('div', { class: 'row' }, check('WebSocket', p.websocket).el, (() => { const sel = h('select', { style: 'width:auto', onchange: e => p.balance = e.target.value }, ['round_robin', 'least_conn', 'ip_hash'].map(b => h('option', { value: b, selected: b === (p.balance || 'round_robin') }, b))); return sel; })()))));
-    // check() не отдаёт события — подвесим чтение значения перед отправкой
-    const wsChecks = () => [...pBox.querySelectorAll('.sub')].forEach((el, i) => { proxies[i].websocket = el.querySelector('input[type=checkbox]').checked; });
-    const drawR = () => rBox.replaceChildren(...redirects.map((r, i) => h('div', { class: 'row', style: 'margin-bottom:6px' },
-      h('input', { value: r.from, style: 'width:150px', placeholder: '/old', oninput: e => r.from = e.target.value }),
-      h('input', { value: r.to, style: 'flex:1', placeholder: 'https://… или /new', oninput: e => r.to = e.target.value }),
-      h('select', { style: 'width:80px', onchange: e => r.code = +e.target.value }, [301, 302, 307, 308].map(c => h('option', { value: c, selected: c === (r.code || 301) }, c))),
-      h('button', { class: 'sm danger', onclick: () => { redirects.splice(i, 1); drawR(); } }, '✕'))));
-    drawP(); drawR();
-    modal(isNew ? 'Новый сайт' : 'Сайт ' + s.domain, h('div', {},
-      field('Домен', domain), field('Алиасы', aliases), field('Корневая директория', root),
-      h('div', { class: 'row' }, h('div', { style: 'flex:1' }, field('Версия PHP', phpSel)), h('div', { style: 'flex:1' }, field('Сертификат (SSL / PKI)', certSel))),
-      force.el, cache.el, prot.el, protNote, field('client_max_body_size', maxBody),
-      h('h2', {}, 'Reverse proxy'), pBox, h('button', { class: 'sm', onclick: () => { proxies.push({ path: '/', upstreams: [], websocket: false, balance: 'round_robin' }); drawP(); } }, '+ правило прокси'),
-      h('h2', { style: 'margin-top:14px' }, 'Редиректы'), rBox, h('button', { class: 'sm', onclick: () => { redirects.push({ from: '', to: '', code: 301 }); drawR(); } }, '+ редирект')),
-      [{ label: 'Отмена' }, {
-        label: 'Сохранить', primary: true, onclick: async () => {
-          wsChecks();
-          const body = { ...s, domain: domain.value, aliases: aliases.value.split(',').map(x => x.trim()).filter(Boolean), root: root.value.trim(), php_version: phpSel.value, cert_id: certSel.value, force_https: force.get(), cache: cache.get(), protected: prot.get(), max_body: maxBody.value, proxies, redirects };
-          await (isNew ? api('POST', '/sites', body) : api('PUT', '/sites/' + s.id, body));
-          load();
-        }
-      }], true);
-  }
-  async function siteConfig(s) {
-    const c = await api('GET', `/sites/${s.id}/config`);
-    const ta = h('textarea', { spellcheck: 'false' }); ta.value = c.config;
-    modal('nginx-конфиг: ' + s.domain, h('div', {},
-      h('p', { class: 'muted small' }, c.raw ? 'Используется ВРУЧНУЮ изменённый конфиг. «Вернуть генерируемый» сбросит правки.' : 'Показан сгенерированный конфиг. После сохранения он станет ручным и перестанет обновляться при изменении настроек сайта. Перед применением выполняется nginx -t; при ошибке изменения откатываются.'), ta),
-      [{ label: 'Отмена' }, { label: 'Вернуть генерируемый', onclick: async () => { await api('PUT', `/sites/${s.id}/config`, { config: '' }); load(); } },
-      { label: 'Сохранить и применить', primary: true, onclick: async () => { await api('PUT', `/sites/${s.id}/config`, { config: ta.value }); load(); } }], true);
-  }
-  async function siteLogs(s) {
-    let kind = 'access';
-    const pre = h('pre', { class: 'log' });
-    const sel = h('select', { style: 'width:auto', onchange: e => { kind = e.target.value; refresh(); } }, h('option', { value: 'access' }, 'access.log'), h('option', { value: 'error' }, 'error.log'));
-    const refresh = guard(async () => { const r = await api('GET', `/sites/${s.id}/logs?kind=${kind}&n=300`); pre.textContent = r.log || '(пусто)'; pre.scrollTop = pre.scrollHeight; });
-    modal('Логи: ' + s.domain, h('div', {}, h('div', { class: 'row', style: 'margin-bottom:8px' }, sel, h('button', { class: 'sm', onclick: refresh }, 'Обновить')), pre), [{ label: 'Закрыть' }], true);
-    refresh();
-  }
+  const draw = () => {
+    const q = search.value.trim().toLowerCase();
+    const list = sites.filter(s => [s.domain, ...(s.aliases || [])].join(' ').toLowerCase().includes(q));
+    grid.replaceChildren(...list.map(s => h('div', { class: 'card site', 'data-domain': s.domain },
+      h('div', {}, h('a', { class: 'site-name', href: siteURL(s), target: '_blank', rel: 'noopener noreferrer', title: 'Открыть сайт' }, s.domain, ' ↗'),
+        h('div', { class: 'muted small ellipsis' }, (s.aliases || []).join(', ') || s.root || 'reverse proxy')),
+      h('div', { class: 'row badges' },
+        s.php_version ? badge('PHP ' + s.php_version) : null,
+        s.proxies?.length ? badge('proxy') : null,
+        s.cert_id ? badge(s.force_https ? 'только HTTPS' : 'HTTPS', 'ok') : badge('HTTP'),
+        s.protected ? badge('🔒 вход', 'warn', 'Доступ только после входа') : null,
+        s.raw_config ? badge('ручной конфиг', 'warn') : null,
+        s.cms ? badge(s.cms) : null),
+      h('div', { class: 'row' },
+        isAdmin() ? h('button', { class: 'sm primary', onclick: () => siteForm(s, load) }, 'Изменить') : null,
+        h('button', { class: 'sm', onclick: guard(() => siteConfig(s, load)) }, 'Конфиг'),
+        isAdmin() ? h('button', { class: 'sm', onclick: () => siteLogs(s) }, 'Логи') : null,
+        isAdmin() ? h('button', { class: 'sm danger push', onclick: () => confirmSiteDelete(s) }, 'Удалить') : null))));
+    if (!list.length) grid.replaceChildren(sites.length ? h('div', { class: 'muted' }, 'Ничего не найдено') : empty('globe', 'Сайтов пока нет', 'Добавьте домен или установите CMS.'));
+  };
+  const load = async () => { sites = await api('GET', '/sites'); draw(); };
+  search.addEventListener('input', draw);
   await load();
+}
+
+async function siteForm(s, done) {
+  const isNew = !s;
+  s = s || { domain: '', aliases: [], root: '', php_version: '', force_https: false, cert_id: '', proxies: [], redirects: [], cache: true, max_body: '64m' };
+  let php, pki;
+  try { [php, pki] = await Promise.all([api('GET', '/php'), api('GET', '/pki')]); } catch (e) { return toast(e.message, true); }
+  const domain = h('input', { value: s.domain, placeholder: 'example.com', name: 'domain' });
+  const aliases = h('input', { value: (s.aliases || []).join(', '), placeholder: 'www.example.com, …', name: 'aliases' });
+  const root = h('input', { value: s.root, placeholder: 'пусто = /var/www/<домен>/public_html', name: 'root' });
+  const phpSel = h('select', { name: 'php' }, h('option', { value: '' }, 'без PHP'), php.filter(v => v.installed || v.version === s.php_version).map(v => h('option', { value: v.version, selected: v.version === s.php_version }, 'PHP ' + v.version + (v.installed ? '' : ' (не установлен)'))));
+  const certs = (pki.certs || []).filter(c => !c.revoked);
+  const certSel = h('select', { name: 'cert' }, h('option', { value: '' }, 'без HTTPS'), certs.map(c => h('option', { value: c.serial, selected: c.serial === s.cert_id }, c.domain + ' (до ' + new Date(c.not_after).toLocaleDateString('ru-RU') + ')')));
+  const force = check('Перенаправлять HTTP → HTTPS', s.force_https);
+  const cache = check('Кэшировать статику (30 дней)', s.cache);
+  const prot = check('Защитить входом (общие аккаунты)', s.protected);
+  const protNote = h('div', { class: 'muted small indent' }, 'Посетитель увидит страницу входа. Аккаунты: Настройки → «Аккаунты сайтов».');
+  api('GET', '/siteusers').then(l => { if (!l.length) protNote.textContent = '⚠ Пока нет ни одного аккаунта — после включения защиты на сайт никто не войдёт. Создайте их в Настройках → «Аккаунты сайтов».'; }).catch(() => { });
+  const maxBody = h('input', { value: s.max_body || '64m', name: 'max_body' });
+  const proxies = JSON.parse(JSON.stringify(s.proxies || [])), redirects = JSON.parse(JSON.stringify(s.redirects || []));
+  const pBox = h('div'), rBox = h('div');
+  const drawP = () => pBox.replaceChildren(...proxies.map((p, i) => h('div', { class: 'sub' },
+    h('div', { class: 'row' }, h('input', { value: p.path, class: 'w-s', placeholder: '/', 'aria-label': 'Путь', oninput: e => p.path = e.target.value }),
+      h('input', { value: (p.upstreams || []).join(', '), class: 'grow', placeholder: 'http://127.0.0.1:3000 (несколько через запятую — балансировка)', 'aria-label': 'Upstream', oninput: e => p.upstreams = e.target.value.split(',').map(x => x.trim()).filter(Boolean) }),
+      h('button', { class: 'sm danger', title: 'Убрать правило', onclick: () => { proxies.splice(i, 1); drawP(); } }, '✕')),
+    h('div', { class: 'row' }, h('label', { class: 'c' }, h('input', { type: 'checkbox', checked: p.websocket, onchange: e => p.websocket = e.target.checked }), 'WebSocket'),
+      h('select', { class: 'w-m', 'aria-label': 'Балансировка', onchange: e => p.balance = e.target.value }, ['round_robin', 'least_conn', 'ip_hash'].map(b => h('option', { value: b, selected: b === (p.balance || 'round_robin') }, b)))))));
+  const drawR = () => rBox.replaceChildren(...redirects.map((r, i) => h('div', { class: 'row gap-b' },
+    h('input', { value: r.from, class: 'w-s', placeholder: '/old', oninput: e => r.from = e.target.value }),
+    h('input', { value: r.to, class: 'grow', placeholder: 'https://… или /new', oninput: e => r.to = e.target.value }),
+    h('select', { class: 'w-xs', onchange: e => r.code = +e.target.value }, [301, 302, 307, 308].map(c => h('option', { value: c, selected: c === (r.code || 301) }, c))),
+    h('button', { class: 'sm danger', onclick: () => { redirects.splice(i, 1); drawR(); } }, '✕'))));
+  drawP(); drawR();
+  const panes = {
+    main: h('div', {}, field('Домен', domain), field('Алиасы', aliases), field('Корневая директория', root),
+      field('Версия PHP', phpSel, 'Показаны установленные версии. Другие — в разделе «PHP».'), field('Максимальный размер запроса', maxBody), cache.el),
+    secure: h('div', {}, field('Сертификат', certSel, 'Выпускаются в разделе «SSL».'), force.el, prot.el, protNote),
+    routes: h('div', {}, h('h3', {}, 'Reverse proxy'), pBox, h('button', { class: 'sm', onclick: () => { proxies.push({ path: '/', upstreams: [], websocket: false, balance: 'round_robin' }); drawP(); } }, '+ правило прокси'),
+      h('h3', {}, 'Редиректы'), rBox, h('button', { class: 'sm', onclick: () => { redirects.push({ from: '', to: '', code: 301 }); drawR(); } }, '+ редирект')),
+  };
+  const tabs = h('div'), body = h('div', { class: 'tab-body' });
+  const show = k => {
+    tabs.replaceChildren(segmented([['main', 'Основное'], ['secure', 'HTTPS и доступ'], ['routes', 'Прокси и редиректы', proxies.length + redirects.length]], k, show));
+    body.replaceChildren(panes[k]);
+  };
+  show('main');
+  modal(isNew ? 'Новый сайт' : 'Сайт ' + s.domain, h('div', {},
+    s.raw_config ? h('div', { class: 'banner' }, 'У сайта ручной конфиг nginx: настройки из этой формы не изменят его. Вернуть генерируемый можно через «Конфиг».') : null, tabs, body),
+    [{ label: 'Отмена' }, {
+      label: 'Сохранить', primary: true, onclick: async () => {
+        const data = { ...s, domain: domain.value, aliases: aliases.value.split(',').map(x => x.trim()).filter(Boolean), root: root.value.trim(), php_version: phpSel.value, cert_id: certSel.value, force_https: force.get(), cache: cache.get(), protected: prot.get(), max_body: maxBody.value, proxies, redirects };
+        await (isNew ? api('POST', '/sites', data) : api('PUT', '/sites/' + s.id, data));
+        toast('Сайт сохранён');
+        if (done) done();
+      }
+    }], true);
+}
+
+async function siteConfig(s, done) {
+  const c = await api('GET', `/sites/${s.id}/config`);
+  const ta = h('textarea', { spellcheck: 'false' }); ta.value = c.config;
+  const save = config => async () => { await api('PUT', `/sites/${s.id}/config`, { config }); toast('Конфиг применён'); if (done) done(); };
+  modal('nginx-конфиг: ' + s.domain, h('div', {},
+    h('p', { class: 'muted small' }, c.raw ? 'Используется ВРУЧНУЮ изменённый конфиг. «Вернуть генерируемый» сбросит правки.' : 'Показан сгенерированный конфиг. После сохранения он станет ручным и перестанет обновляться при изменении настроек сайта. Перед применением выполняется nginx -t; при ошибке изменения откатываются.'), ta),
+    isAdmin() ? [{ label: 'Отмена' }, { label: 'Вернуть генерируемый', onclick: () => save('')() }, { label: 'Сохранить и применить', primary: true, onclick: () => save(ta.value)() }] : null, true);
+}
+
+async function siteLogs(s) {
+  let kind = 'access';
+  const pre = h('pre', { class: 'log' }), tabs = h('div');
+  const refresh = guard(async () => { const r = await api('GET', `/sites/${s.id}/logs?kind=${kind}&n=300`); pre.textContent = r.log || '(пусто)'; pre.scrollTop = pre.scrollHeight; });
+  const pick = k => { kind = k; tabs.replaceChildren(segmented([['access', 'access.log'], ['error', 'error.log']], k, pick)); refresh(); };
+  modal('Логи: ' + s.domain, h('div', {}, h('div', { class: 'row sp' }, tabs, h('button', { class: 'sm', onclick: refresh }, 'Обновить')), pre), [{ label: 'Закрыть' }], true);
+  pick('access');
 }
 
 // ---------- CMS ----------
 async function pageCMS(main) {
   const [cat, php] = await Promise.all([api('GET', '/cms'), api('GET', '/php')]);
-  main.append(h('h1', {}, 'Автоустановка CMS'), h('p', { class: 'muted' }, 'Создаётся БД и пользователь, скачивается архив, пишется конфиг, настраиваются права и виртуальный хост nginx.'),
+  main.append(pageHead('Установить CMS', 'Создаётся база и пользователь, скачивается архив, настраиваются права и виртуальный хост.'),
     h('div', { class: 'grid' }, cat.map(a => h('div', { class: 'card cms' }, h('h2', {}, a.name), h('div', { class: 'muted' }, a.description),
-      h('div', {}, a.auto_config ? h('span', { class: 'badge ok' }, 'конфиг авто') : h('span', { class: 'badge' }, 'через мастер CMS')),
-      h('button', { class: 'primary', onclick: () => install(a) }, 'Установить')))));
+      h('div', {}, a.auto_config ? badge('конфиг создаётся сам', 'ok') : badge('через мастер CMS')),
+      isAdmin() ? h('button', { class: 'primary', onclick: () => install(a) }, 'Установить') : null))));
   function install(a) {
+    const installed = php.filter(v => v.installed);
     const domain = h('input', { placeholder: 'example.com' }), aliases = h('input', { placeholder: 'www.example.com' });
-    const phpSel = h('select', {}, php.filter(v => v.installed).length ? php.filter(v => v.installed).map(v => h('option', { value: v.version }, 'PHP ' + v.version)) : php.map(v => h('option', { value: v.version }, 'PHP ' + v.version + ' (не установлен)')));
+    const phpSel = h('select', {}, installed.length ? installed.slice().reverse().map(v => h('option', { value: v.version }, 'PHP ' + v.version)) : h('option', { value: '' }, 'сначала установите PHP'));
     const eng = h('select', {}, h('option', { value: 'mysql' }, 'MySQL / MariaDB'), h('option', { value: 'postgres' }, 'PostgreSQL'));
     modal('Установка ' + a.name, h('div', {}, field('Домен', domain), field('Алиасы (через запятую)', aliases), field('Версия PHP', phpSel), a.id === 'laravel' ? null : field('СУБД', eng)),
       [{ label: 'Отмена' }, {
@@ -411,132 +513,171 @@ async function pageCMS(main) {
 }
 
 // ---------- PHP ----------
-async function pagePHP(main) {
-  let ver = null;
-  const top = h('div'), bottom = h('div');
-  main.append(h('h1', {}, 'PHP & Модули'), top, bottom);
-  const loadVersions = async () => {
-    const vs = await api('GET', '/php');
-    if (!ver) ver = (vs.find(v => v.installed) || vs[0]).version;
-    top.replaceChildren(h('div', { class: 'card' }, h('table', {}, h('thead', {}, h('tr', {}, ['Версия', 'Статус', 'Сокет', ''].map(x => h('th', {}, x)))),
-      h('tbody', {}, vs.map(v => h('tr', {}, h('td', {}, h('b', {}, 'PHP ' + v.version)), h('td', {}, h('span', { class: 'badge ' + (v.installed ? 'ok' : '') }, v.installed ? 'установлен' : 'нет')), h('td', { class: 'mono small' }, v.socket),
-        h('td', { class: 'row' }, v.installed ? h('button', { class: 'sm', onclick: () => { ver = v.version; loadDetail(); } }, 'Настроить') :
-          h('button', { class: 'sm primary', onclick: guard(async () => { const r = await api('POST', `/php/${v.version}/install`); jobModal(r.job, 'Установка PHP ' + v.version, loadVersions); }) }, 'Установить'))))))));
-    if (vs.find(v => v.version === ver && v.installed)) loadDetail(); else bottom.replaceChildren();
+function moduleState(m) {
+  if (!m.installed) return badge('не установлен');
+  if (!m.extensions.length) return badge('установлен', 'ok');
+  if (m.loaded) return badge('загружен', 'ok');
+  if (m.enabled) return badge('не загружается', 'err', 'Включён, но PHP-FPM его не загружает — смотрите journalctl');
+  return badge('выключен', 'warn');
+}
+
+async function pagePHP(main, sub) {
+  const versions = await api('GET', '/php');
+  const ver = (versions.find(v => v.version === sub) || [...versions].reverse().find(v => v.installed) || versions[versions.length - 1]).version;
+  const cur = versions.find(v => v.version === ver);
+  const body = h('div');
+  main.append(pageHead('PHP', 'Версии, модули и настройки PHP-FPM'),
+    h('div', { class: 'seg versions' }, versions.map(v => h('button', { class: v.version === ver ? 'on' : '', 'data-key': v.version, onclick: () => goTo('php/' + v.version) }, h('span', { class: 'dot' + (v.installed ? ' ok' : '') }), v.version))), body);
+  if (!cur.installed) {
+    body.append(empty('code', 'PHP ' + ver + ' не установлен', 'Будут установлены php' + ver + '-fpm, cli и common. Модули можно добавить после этого.',
+      isAdmin() ? h('button', { class: 'primary', onclick: guard(async () => { const r = await api('POST', `/php/${ver}/install`); jobModal(r.job, 'Установка PHP ' + ver, () => renderShell()); }) }, 'Установить PHP ' + ver) : null));
+    return;
+  }
+  let tab = 'modules', filter = 'all', mods = [];
+  const tabs = h('div', { class: 'row sp' }), pane = h('div');
+  const search = h('input', { type: 'search', class: 'filter', placeholder: 'Найти модуль…', 'aria-label': 'Найти модуль' });
+  const chips = h('div'), list = h('div');
+  const run = (m, a) => guard(async () => { const r = await api('POST', `/php/${ver}/modules/${m.name}/${a}`); jobModal(r.job, `PHP ${ver}: ${{ install: 'установка', remove: 'удаление', enable: 'включение', disable: 'выключение' }[a]} ${m.name}`, () => loadMods()); });
+  const upgrade = guard(async () => { const r = await api('POST', `/php/${ver}/upgrade`); jobModal(r.job, 'Обновление пакетов PHP ' + ver, () => loadMods()); });
+  const drawTabs = () => {
+    const n = mods.filter(m => m.upgradable).length;
+    tabs.replaceChildren(segmented([['modules', 'Модули'], ['ini', 'Настройки php.ini']], tab, k => { tab = k; drawTabs(); drawPane(); }),
+      isAdmin() ? h('button', { class: n ? 'primary' : '', onclick: upgrade }, n ? `Обновить пакеты (${n})` : 'Проверить и обновить пакеты') : h('span'));
   };
-  const loadDetail = async () => {
-    const [mods, ini] = await Promise.all([api('GET', `/php/${ver}/modules`), api('GET', `/php/${ver}/ini`)]);
-    const inputs = {};
-    const act = (m, a) => guard(async () => { const r = await api('POST', `/php/${ver}/modules/${m.name}/${a}`); jobModal(r.job, `PHP ${ver}: ${a} ${m.name}`, loadDetail); });
-    bottom.replaceChildren(
-      h('div', { class: 'card' }, h('h2', {}, 'php.ini — PHP ' + ver), h('div', { class: 'grid' }, ini.keys.map(k => { inputs[k] = h('input', { value: ini.values[k] || '', placeholder: 'по умолчанию' }); return field(k, inputs[k]); })),
-        h('button', { class: 'primary', onclick: guard(async () => { const v = {}; for (const k of ini.keys) v[k] = inputs[k].value; await api('PUT', `/php/${ver}/ini`, { values: v }); toast('Сохранено, PHP-FPM перезапущен'); }) }, 'Сохранить и перезапустить пул')),
-      h('div', { class: 'card' }, h('h2', {}, 'Модули — PHP ' + ver), h('table', {}, h('thead', {}, h('tr', {}, ['Модуль', 'Статус', ''].map(x => h('th', {}, x)))),
-        h('tbody', {}, mods.map(m => h('tr', {}, h('td', { class: 'mono' }, m.name), h('td', {}, h('span', { class: 'badge ' + (m.loaded ? 'ok' : m.installed ? 'warn' : '') }, m.loaded ? 'загружен' : m.installed ? 'установлен' : 'нет')),
-          h('td', { class: 'row' }, !m.installed ? h('button', { class: 'sm primary', onclick: act(m, 'install') }, 'Установить') : [
-            m.loaded ? h('button', { class: 'sm', onclick: act(m, 'disable') }, 'Выключить') : h('button', { class: 'sm', onclick: act(m, 'enable') }, 'Включить'),
-            h('button', { class: 'sm danger', onclick: act(m, 'remove') }, 'Удалить')])))))));
+  const drawList = () => {
+    const q = search.value.trim().toLowerCase();
+    const tests = { all: () => true, installed: m => m.installed, available: m => !m.installed, updates: m => m.upgradable };
+    chips.replaceChildren(segmented([['all', 'Все'], ['installed', 'Установленные', mods.filter(tests.installed).length], ['available', 'Доступные'], ['updates', 'Обновления', mods.filter(tests.updates).length]], filter, k => { filter = k; drawList(); }));
+    const shown = mods.filter(m => tests[filter](m) && (m.name + ' ' + m.extensions.join(' ')).toLowerCase().includes(q))
+      .sort((a, b) => (b.installed - a.installed) || a.name.localeCompare(b.name));
+    list.replaceChildren(table(['Модуль', 'Состояние', 'Версия', ''], shown.map(m => h('tr', { 'data-module': m.name },
+      h('td', {}, h('b', {}, m.name), m.extensions.length > 1 || (m.extensions.length === 1 && m.extensions[0] !== m.name) ? h('div', { class: 'muted small' }, m.extensions.join(', ')) : null),
+      h('td', {}, moduleState(m), m.required ? h('span', { class: 'gap-l' }, badge('обязательный', '', 'От пакета зависит сам PHP-FPM: его нельзя удалить')) : null),
+      h('td', { class: 'small muted mono', title: m.upgradable ? 'Доступна ' + m.candidate : '' }, (m.version || m.candidate || '').replace(/\+.*$/, '').replace(/^\d+:/, ''), m.upgradable ? h('span', { class: 'gap-l' }, badge('есть обновление', 'warn')) : null),
+      isAdmin() ? actionsCell(
+        !m.installed ? h('button', { class: 'sm primary', onclick: run(m, 'install') }, 'Установить') : null,
+        m.installed && m.extensions.length ? h('label', { class: 'switch', title: m.enabled ? 'Выключить' : 'Включить' },
+          h('input', { type: 'checkbox', checked: m.enabled, 'aria-label': 'Включить ' + m.name, onchange: e => { e.target.checked = m.enabled; run(m, m.enabled ? 'disable' : 'enable')(); } }), h('i')) : null,
+        m.installed && !m.required ? h('button', { class: 'sm danger', onclick: () => confirmBox('Удалить пакет php' + ver + '-' + m.name + '?', run(m, 'remove')) }, 'Удалить') : null) : h('td'))), 'Ничего не найдено'));
   };
-  await loadVersions();
+  const loadMods = async () => {
+    try { mods = await api('GET', `/php/${ver}/modules`); } catch (e) { return toast(e.message, true); }
+    drawTabs(); drawList();
+  };
+  const drawPane = guard(async () => {
+    if (tab === 'modules') { pane.replaceChildren(h('div', { class: 'card' }, h('div', { class: 'row sp gap-b' }, chips, search), list)); drawList(); return; }
+    const ini = await api('GET', `/php/${ver}/ini`), inputs = {};
+    pane.replaceChildren(h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Пустое поле — значение по умолчанию. После сохранения PHP-FPM ' + ver + ' перезапустится.'),
+      h('div', { class: 'grid' }, ini.keys.map(k => { inputs[k] = h('input', { value: ini.values[k] || '', placeholder: 'по умолчанию', name: k }); return field(k, inputs[k]); })),
+      isAdmin() ? h('button', { class: 'primary', onclick: guard(async () => { const v = {}; for (const k of ini.keys) v[k] = inputs[k].value; await api('PUT', `/php/${ver}/ini`, { values: v }); toast('Сохранено, PHP-FPM перезапущен'); }) }, 'Сохранить и перезапустить') : null));
+  });
+  search.addEventListener('input', drawList);
+  body.append(tabs, pane);
+  list.append(h('div', { class: 'muted' }, 'Загружаю список пакетов…'));
+  drawTabs(); await drawPane(); await loadMods();
 }
 
 // ---------- Базы данных ----------
-async function pageDB(main) {
-  let eng = 'mysql';
+async function pageDB(main, sub) {
   const st = await api('GET', '/db');
+  const eng = sub === 'postgres' ? 'postgres' : 'mysql';
   const body = h('div');
-  const tabs = h('div', { class: 'tabs' });
-  main.append(h('h1', {}, 'Базы данных'), tabs, body);
-  const drawTabs = () => tabs.replaceChildren(...[['mysql', 'MySQL / MariaDB'], ['postgres', 'PostgreSQL']].map(([k, l]) => h('button', { class: eng === k ? 'on' : '', onclick: () => { eng = k; drawTabs(); load(); } }, l + (st[k]?.installed ? '' : ' (не установлен)'))));
-  const showCreds = (title, o) => modal(title, h('div', {}, h('p', { class: 'muted' }, 'Сохраните пароль — повторно он показан не будет.'), h('pre', { class: 'log' }, Object.entries(o).map(([k, v]) => k + ': ' + v).join('\n'))));
-  async function load() {
-    if (!st[eng]?.installed) {
-      const name = eng === 'mysql' ? 'MariaDB (совместима с MySQL)' : 'PostgreSQL';
-      body.replaceChildren(h('div', { class: 'card empty' }, icon('database', 36), h('h2', {}, 'Сервер СУБД не установлен'),
-        h('p', { class: 'muted' }, 'Панель установит ' + name + ' через apt и включит автозапуск.'),
-        h('button', { class: 'primary', onclick: guard(async () => { const r = await api('POST', `/db/${eng}/install`); jobModal(r.job, 'Установка ' + name, () => renderShell()); }) }, 'Установить ' + (eng === 'mysql' ? 'MariaDB' : 'PostgreSQL'))));
-      return;
-    }
-    const [dbs, users, backups] = await Promise.all([api('GET', `/db/${eng}/databases`), api('GET', `/db/${eng}/users`), api('GET', '/dbbackups')]);
-    body.replaceChildren(
-      h('div', { class: 'card' }, h('div', { class: 'row sp' }, h('h2', {}, 'Базы данных'), h('button', { class: 'primary sm', onclick: createDB }, '+ База')),
-        h('table', {}, h('tbody', {}, dbs.map(d => h('tr', {}, h('td', { class: 'mono' }, d), h('td', { class: 'row', style: 'justify-content:flex-end' },
-          h('button', { class: 'sm', onclick: guard(async () => { const r = await api('POST', `/db/${eng}/databases/${d}/backup`); jobModal(r.job, 'Бэкап ' + d, load); }) }, 'Бэкап'),
-          h('button', { class: 'sm', onclick: () => grant(d, users) }, 'Права'),
-          h('button', { class: 'sm danger', onclick: () => confirmBox('Удалить базу ' + d + '? Данные будут потеряны.', async () => { await api('DELETE', `/db/${eng}/databases/${d}`); load(); }) }, 'Удалить'))))))),
-      h('div', { class: 'card' }, h('div', { class: 'row sp' }, h('h2', {}, 'Пользователи'), h('button', { class: 'primary sm', onclick: createUser }, '+ Пользователь')),
-        h('table', {}, h('tbody', {}, users.map(u => h('tr', {}, h('td', { class: 'mono' }, u.name + (u.host ? '@' + u.host : '')), h('td', { style: 'text-align:right' },
-          h('button', { class: 'sm danger', onclick: () => confirmBox('Удалить пользователя ' + u.name + '?', async () => { await api('DELETE', `/db/${eng}/users/${u.name}`); load(); }) }, 'Удалить'))))))),
-      h('div', { class: 'card' }, h('h2', {}, 'Резервные копии'), backups.length ? h('table', {}, h('tbody', {}, backups.map(b => h('tr', {}, h('td', { class: 'mono' }, b.file), h('td', { class: 'muted' }, fmtBytes(b.size) + ' · ' + fmtDate(b.time)), h('td', { class: 'row', style: 'justify-content:flex-end' },
-        h('a', { class: 'btn sm', href: '/api/dbbackups/' + b.file, style: 'text-decoration:none' }, 'Скачать'),
-        h('button', { class: 'sm', onclick: () => restore(b, dbs) }, 'Восстановить')))))) : h('div', { class: 'muted' }, 'Копий пока нет')));
+  main.append(pageHead('Базы данных'), h('div', { class: 'seg versions' }, [['mysql', 'MySQL / MariaDB'], ['postgres', 'PostgreSQL']].map(([k, l]) =>
+    h('button', { class: eng === k ? 'on' : '', 'data-key': k, onclick: () => goTo('db/' + k) }, h('span', { class: 'dot' + (st[k]?.installed ? ' ok' : '') }), l))), body);
+  if (!st[eng]?.installed) {
+    const name = eng === 'mysql' ? 'MariaDB' : 'PostgreSQL';
+    body.append(empty('database', 'Сервер СУБД не установлен', 'Панель установит ' + name + ' через apt и включит автозапуск.',
+      isAdmin() ? h('button', { class: 'primary', onclick: guard(async () => { const r = await api('POST', `/db/${eng}/install`); jobModal(r.job, 'Установка ' + name, () => renderShell()); }) }, 'Установить ' + name) : null));
+    return;
   }
+  const showCreds = (title, o) => modal(title, h('div', {}, h('p', { class: 'muted' }, 'Сохраните пароль — повторно он показан не будет.'), h('pre', { class: 'log' }, Object.entries(o).map(([k, v]) => k + ': ' + v).join('\n'))));
+  let tab = 'dbs', dbs = [], users = [], backups = [];
+  const tabs = h('div', { class: 'row sp' }), pane = h('div', { class: 'card' });
+  const draw = () => {
+    tabs.replaceChildren(segmented([['dbs', 'Базы', dbs.length], ['users', 'Пользователи', users.length], ['backups', 'Копии', backups.length]], tab, k => { tab = k; draw(); }),
+      !isAdmin() ? h('span') : tab === 'users' ? h('button', { class: 'primary', onclick: createUser }, '+ Пользователь') : tab === 'dbs' ? h('button', { class: 'primary', onclick: createDB }, '+ База') : h('span'));
+    if (tab === 'dbs') pane.replaceChildren(table(['База', ''], dbs.map(d => h('tr', {}, h('td', { class: 'mono' }, d), isAdmin() ? actionsCell(
+      h('button', { class: 'sm', onclick: guard(async () => { const r = await api('POST', `/db/${eng}/databases/${d}/backup`); jobModal(r.job, 'Бэкап ' + d, load); }) }, 'Бэкап'),
+      h('button', { class: 'sm', onclick: () => grant(d) }, 'Права'),
+      h('button', { class: 'sm danger', onclick: () => confirmBox('Удалить базу ' + d + '? Данные будут потеряны.', async () => { await api('DELETE', `/db/${eng}/databases/${d}`); load(); }) }, 'Удалить')) : h('td'))), 'Баз пока нет'));
+    else if (tab === 'users') pane.replaceChildren(table(['Пользователь', ''], users.map(u => h('tr', {}, h('td', { class: 'mono' }, u.name + (u.host ? '@' + u.host : '')), isAdmin() ? actionsCell(
+      h('button', { class: 'sm danger', onclick: () => confirmBox('Удалить пользователя ' + u.name + '?', async () => { await api('DELETE', `/db/${eng}/users/${u.name}`); load(); }) }, 'Удалить')) : h('td'))), 'Пользователей пока нет'));
+    else pane.replaceChildren(table(['Файл', 'Размер и дата', ''], backups.map(b => h('tr', {}, h('td', { class: 'mono' }, b.file), h('td', { class: 'muted' }, fmtBytes(b.size) + ' · ' + fmtDate(b.time)), actionsCell(
+      h('a', { class: 'btn sm', href: '/api/dbbackups/' + b.file }, 'Скачать'),
+      h('button', { class: 'sm', onclick: () => restore(b) }, 'Восстановить')))), 'Копий пока нет'));
+  };
+  const load = async () => {
+    [dbs, users, backups] = await Promise.all([api('GET', `/db/${eng}/databases`), api('GET', `/db/${eng}/users`), isAdmin() ? api('GET', '/dbbackups') : []]);
+    backups = backups.filter(b => b.file.startsWith(eng + '_'));
+    draw();
+  };
   function createDB() {
-    const name = h('input', { placeholder: 'mydb' }), user = h('input', { placeholder: 'пусто — без пользователя' }), pass = h('input', { placeholder: 'пусто — сгенерировать' });
+    const name = h('input', { placeholder: 'mydb', name: 'db' }), user = h('input', { placeholder: 'пусто — без пользователя', name: 'user' }), pass = h('input', { placeholder: 'пусто — сгенерировать', name: 'pass' });
     const coll = h('select', {}, ['utf8mb4_unicode_ci', 'utf8mb4_general_ci', 'utf8mb4_0900_ai_ci', 'utf8mb4_bin', 'utf8_general_ci', 'latin1_swedish_ci'].map(c => h('option', { value: c }, c)));
     modal('Новая база данных', h('div', {}, field('Имя', name), eng === 'mysql' ? field('Кодировка', coll) : null, field('Создать пользователя (владельца)', user), field('Пароль', pass)),
       [{ label: 'Отмена' }, { label: 'Создать', primary: true, onclick: async () => { const r = await api('POST', `/db/${eng}/databases`, { name: name.value, collation: coll.value, user: user.value, password: pass.value }); load(); if (r.user) showCreds('Данные доступа', { 'БД': r.name, 'Пользователь': r.user, 'Пароль': r.password }); } }]);
   }
   function createUser() {
-    const name = h('input'), pass = h('input', { placeholder: 'пусто — сгенерировать' });
+    const name = h('input', { name: 'user' }), pass = h('input', { placeholder: 'пусто — сгенерировать' });
     modal('Новый пользователь', h('div', {}, field('Имя', name), field('Пароль', pass)),
       [{ label: 'Отмена' }, { label: 'Создать', primary: true, onclick: async () => { const r = await api('POST', `/db/${eng}/users`, { name: name.value, password: pass.value }); load(); showCreds('Данные доступа', { 'Пользователь': r.name, 'Пароль': r.password }); } }]);
   }
-  function grant(d, users) {
+  function grant(d) {
     const sel = h('select', {}, users.map(u => h('option', { value: u.name }, u.name)));
     modal('Права на ' + d, field('Выдать ALL PRIVILEGES пользователю', sel), [{ label: 'Отмена' }, { label: 'Выдать', primary: true, onclick: async () => { await api('POST', `/db/${eng}/grant`, { db: d, user: sel.value }); toast('Права выданы'); } }]);
   }
-  function restore(b, dbs) {
+  function restore(b) {
     const sel = h('select', {}, dbs.map(d => h('option', { value: d }, d)));
     modal('Восстановление ' + b.file, h('div', {}, h('p', { class: 'muted' }, 'Дамп будет загружен в выбранную существующую базу.'), field('База', sel)),
       [{ label: 'Отмена' }, { label: 'Восстановить', primary: true, onclick: async () => { const r = await api('POST', `/db/${eng}/databases/${sel.value}/restore`, { file: b.file }); jobModal(r.job, 'Восстановление'); } }]);
   }
-  drawTabs(); await load();
+  body.append(tabs, pane);
+  await load();
 }
 
 // ---------- PKI ----------
 async function pagePKI(main) {
   const body = h('div');
   main.append(body);
-  const dl = (href, label) => h('a', { class: 'btn sm', href, style: 'text-decoration:none' }, label);
+  const dl = (href, label) => h('a', { class: 'btn sm', href }, label);
+  let cas = [];
   async function load() {
     const d = await api('GET', '/pki');
+    cas = d.cas;
     const caName = id => (d.cas.find(c => c.id === id) || { name: id }).name;
-    const head = h('div', { class: 'row sp page-h' }, h('h1', {}, 'SSL / PKI'), h('div', { class: 'row' },
-      h('button', { onclick: importCA }, 'Загрузить свой CA'), h('button', { class: 'primary', onclick: createCA }, '+ Создать CA')));
-
+    const head = pageHead('SSL / PKI', 'Свои корневые сертификаты и сертификаты для сайтов',
+      isAdmin() ? h('button', { onclick: importCA }, 'Загрузить свой CA') : null,
+      isAdmin() ? h('button', { onclick: createCA }, '+ Создать CA') : null,
+      isAdmin() && d.cas.length ? h('button', { class: 'primary', onclick: issue }, '+ Выпустить сертификат') : null);
     const caCards = d.cas.length ?
-      h('div', { class: 'grid' }, d.cas.map(c => h('div', { class: 'card' },
-        h('div', { class: 'row sp' }, h('h2', { style: 'margin:0' }, c.name), h('span', { class: 'badge' + (c.expired ? ' err' : ''), }, c.expired ? 'истёк' : (c.imported ? 'импортирован' : 'создан панелью'))),
-        h('div', { class: 'small', style: 'margin-top:8px;word-break:break-word' }, c.subject),
+      h('div', { class: 'grid' }, d.cas.map(c => h('div', { class: 'card', 'data-ca': c.name },
+        h('div', { class: 'row sp' }, h('h2', {}, c.name), badge(c.expired ? 'истёк' : (c.imported ? 'импортирован' : 'создан панелью'), c.expired ? 'err' : '')),
+        h('div', { class: 'small wrap' }, c.subject),
         h('div', { class: 'muted small' }, c.key_type + ' · до ' + new Date(c.not_after).toLocaleDateString('ru-RU')),
-        h('div', { class: 'mono small muted', style: 'word-break:break-all;margin-top:6px' }, 'SHA-256: ' + c.fingerprint),
-        h('div', { class: 'row', style: 'margin-top:12px' }, dl('/api/pki/cas/' + c.id + '/ca.crt', 'ca.crt'), dl('/api/pki/cas/' + c.id + '/crl', 'CRL'),
-          h('button', { class: 'sm danger', onclick: () => confirmBox('Удалить CA «' + c.name + '» вместе с его закрытым ключом? Это действие необратимо.', async () => { await api('DELETE', '/pki/cas/' + c.id); load(); }) }, 'Удалить'))))) :
-      h('div', { class: 'card empty' }, icon('shield', 36), h('h2', {}, 'Корневых сертификатов пока нет'),
-        h('p', { class: 'muted' }, 'Создайте новый Root CA или загрузите свой (сертификат + закрытый ключ), чтобы выпускать сертификаты для локальной разработки и закрытого контура.'),
-        h('div', { class: 'row', style: 'justify-content:center' }, h('button', { class: 'primary', onclick: createCA }, 'Создать Root CA'), h('button', { onclick: importCA }, 'Загрузить свой CA')));
-
-    const certs = h('div', { class: 'card' }, h('div', { class: 'row sp' }, h('h2', {}, 'Выпущенные сертификаты'), d.cas.length ? h('button', { class: 'primary sm', onclick: issue }, '+ Выпустить') : null),
-      d.certs.length ? h('table', {}, h('thead', {}, h('tr', {}, ['Домен', 'SAN', 'CA', 'До', 'Статус', ''].map(x => h('th', {}, x)))), h('tbody', {}, d.certs.map(c => h('tr', {},
+        h('details', { class: 'small muted' }, h('summary', {}, 'Отпечаток SHA-256'), h('div', { class: 'mono wrap' }, c.fingerprint)),
+        h('div', { class: 'row gap-t' }, dl('/api/pki/cas/' + c.id + '/ca.crt', 'Скачать ca.crt'), dl('/api/pki/cas/' + c.id + '/crl', 'CRL'),
+          isAdmin() ? h('button', { class: 'sm danger push', onclick: () => confirmBox('Удалить CA «' + c.name + '» вместе с его закрытым ключом? Это действие необратимо.', async () => { await api('DELETE', '/pki/cas/' + c.id); load(); }) }, 'Удалить') : null)))) :
+      empty('shield', 'Корневых сертификатов пока нет', 'Создайте новый Root CA или загрузите свой, чтобы выпускать сертификаты для локальной сети.',
+        isAdmin() ? h('button', { class: 'primary', onclick: createCA }, 'Создать Root CA') : null);
+    const certs = h('div', { class: 'card' }, h('h2', {}, 'Выпущенные сертификаты'),
+      table(['Домен', 'SAN', 'CA', 'До', 'Статус', ''], d.certs.map(c => h('tr', {},
         h('td', {}, h('b', {}, c.domain)), h('td', { class: 'small muted' }, (c.sans || []).join(', ')), h('td', { class: 'small' }, caName(c.ca_id)), h('td', {}, new Date(c.not_after).toLocaleDateString('ru-RU')),
-        h('td', {}, h('span', { class: 'badge ' + (c.revoked ? 'err' : 'ok') }, c.revoked ? 'отозван' : 'действует')),
-        h('td', { class: 'row' }, dl(`/api/pki/certs/${c.serial}/download`, 'PEM'),
-          c.revoked ? null : h('button', { class: 'sm', onclick: () => confirmBox('Отозвать сертификат ' + c.domain + '? Он будет снят с сайтов.', async () => { await api('POST', `/pki/certs/${c.serial}/revoke`); load(); }, 'Отозвать') }, 'Отозвать'),
-          h('button', { class: 'sm danger', onclick: () => confirmBox('Удалить сертификат ' + c.domain + '?', async () => { await api('DELETE', `/pki/certs/${c.serial}`); load(); }) }, 'Удалить')))))) : h('div', { class: 'muted' }, 'Сертификатов нет'));
-    body.replaceChildren(head, caCards, d.cas.length ? certs : null);
-    window.__cas = d.cas;
+        h('td', {}, badge(c.revoked ? 'отозван' : 'действует', c.revoked ? 'err' : 'ok')),
+        actionsCell(dl(`/api/pki/certs/${c.serial}/download`, 'PEM'),
+          c.revoked || !isAdmin() ? null : h('button', { class: 'sm', onclick: () => confirmBox('Отозвать сертификат ' + c.domain + '? Он будет снят с сайтов.', async () => { await api('POST', `/pki/certs/${c.serial}/revoke`); load(); }, 'Отозвать') }, 'Отозвать'),
+          isAdmin() ? h('button', { class: 'sm danger', onclick: () => confirmBox('Удалить сертификат ' + c.domain + '?', async () => { await api('DELETE', `/pki/certs/${c.serial}`); load(); }) }, 'Удалить') : null))), 'Сертификатов нет'));
+    body.replaceChildren(head, caCards, d.cas.length ? certs : '');
   }
   function createCA() {
-    const name = h('input', { value: 'Root CA' }), cn = h('input', { placeholder: 'пусто — как название' }), org = h('input', { placeholder: 'Организация' }), years = h('input', { value: '10', type: 'number' });
+    const name = h('input', { value: 'Root CA', name: 'name' }), cn = h('input', { placeholder: 'пусто — как название' }), org = h('input', { placeholder: 'Организация' }), years = h('input', { value: '10', type: 'number' });
     modal('Создание Root CA', h('div', {}, field('Название (для списка)', name), field('Common Name', cn), field('Организация', org), field('Срок, лет', years), h('p', { class: 'muted small' }, 'Генерация RSA-4096 может занять несколько секунд.')),
       [{ label: 'Отмена' }, { label: 'Создать', primary: true, onclick: async () => { await api('POST', '/pki/cas', { name: name.value, cn: cn.value, org: org.value, years: +years.value }); load(); } }]);
   }
   function importCA() {
     const name = h('input', { placeholder: 'Например: Корпоративный CA' });
-    const cert = h('textarea', { spellcheck: 'false', placeholder: '-----BEGIN CERTIFICATE-----', style: 'min-height:130px' });
-    const key = h('textarea', { spellcheck: 'false', placeholder: '-----BEGIN PRIVATE KEY-----', style: 'min-height:130px' });
-    const pick = (target) => h('input', { type: 'file', accept: '.pem,.crt,.cer,.key', style: 'margin-top:6px', onchange: async e => { const f = e.target.files[0]; if (f) target.value = await f.text(); } });
+    const cert = h('textarea', { spellcheck: 'false', placeholder: '-----BEGIN CERTIFICATE-----', class: 'short' });
+    const key = h('textarea', { spellcheck: 'false', placeholder: '-----BEGIN PRIVATE KEY-----', class: 'short' });
+    const pick = target => h('input', { type: 'file', accept: '.pem,.crt,.cer,.key', onchange: async e => { const f = e.target.files[0]; if (f) target.value = await f.text(); } });
     modal('Загрузка своего корневого сертификата', h('div', {},
       h('p', { class: 'muted small' }, 'Нужны сертификат CA и его закрытый ключ в формате PEM (RSA, ECDSA или Ed25519; ключ без пароля). Закрытый ключ сохраняется на сервере с правами 0600 — панель подписывает им выпускаемые сертификаты.'),
       field('Название', name),
@@ -545,11 +686,10 @@ async function pagePKI(main) {
       [{ label: 'Отмена' }, { label: 'Загрузить', primary: true, onclick: async () => { await api('POST', '/pki/cas/import', { name: name.value, cert: cert.value, key: key.value }); load(); toast('Корневой сертификат добавлен'); } }], true);
   }
   function issue() {
-    const cas = window.__cas || [];
     const ca = h('select', {}, cas.filter(c => !c.expired).map(c => h('option', { value: c.id }, c.name + ' (' + c.key_type + ')')));
-    const dom = h('input', { placeholder: 'dev.local' }), sans = h('input', { placeholder: 'www.dev.local, 192.168.1.10' }), days = h('input', { value: '397', type: 'number' });
+    const dom = h('input', { placeholder: 'dev.local', name: 'domain' }), sans = h('input', { placeholder: 'www.dev.local, 192.168.1.10', name: 'sans' }), days = h('input', { value: '397', type: 'number' });
     modal('Выпуск сертификата', h('div', {}, field('Корневой сертификат (CA)', ca), field('Домен', dom), field('Дополнительные SAN (через запятую)', sans), field('Срок, дней (до 825; не дольше срока CA)', days)),
-      [{ label: 'Отмена' }, { label: 'Выпустить', primary: true, onclick: async () => { await api('POST', '/pki/certs', { ca_id: ca.value, domain: dom.value, sans: sans.value.split(',').map(x => x.trim()).filter(Boolean), days: +days.value }); load(); toast('Выпущен. Назначьте его сайту в разделе «Веб-сайты».'); } }]);
+      [{ label: 'Отмена' }, { label: 'Выпустить', primary: true, onclick: async () => { await api('POST', '/pki/certs', { ca_id: ca.value, domain: dom.value, sans: sans.value.split(',').map(x => x.trim()).filter(Boolean), days: +days.value }); load(); toast('Выпущен. Назначьте его сайту: Сайты → Изменить → «HTTPS и доступ».'); } }]);
   }
   await load();
 }
@@ -559,9 +699,9 @@ function loadScript(src) { return new Promise((res, rej) => { const s = document
 function loadCSS(href) { document.head.append(h('link', { rel: 'stylesheet', href })); }
 
 async function pageTerminal(main) {
-  if (!ME.terminal_enabled) { main.append(h('h1', {}, 'Терминал'), h('div', { class: 'card muted' }, 'Терминал отключён в конфигурации.')); return; }
+  if (!ME.terminal_enabled) { main.append(pageHead('Терминал'), h('div', { class: 'card muted' }, 'Терминал отключён в конфигурации.')); return; }
   const box = h('div');
-  main.append(h('h1', {}, 'Терминал'), box);
+  main.append(pageHead('Терминал', 'Сессия root на сервере'), box);
   const pass = h('input', { type: 'password', autocomplete: 'current-password' }), totp = h('input', { inputmode: 'numeric', maxlength: 6, placeholder: 'если включена 2FA' });
   const err = h('div', { class: 'err-box', style: 'display:none' });
   const go = async () => {
@@ -571,7 +711,7 @@ async function pageTerminal(main) {
     } catch (e) { err.textContent = e.message; err.style.display = 'block'; }
   };
   pass.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
-  box.append(h('div', { class: 'card', style: 'max-width:420px' }, h('h2', {}, 'Подтвердите личность'), h('p', { class: 'muted small' }, 'Доступ к терминалу даёт полный контроль над сервером (root). Подтвердите пароль для открытия сессии.'), err, field('Пароль', pass), field('Код 2FA', totp), h('button', { class: 'primary', onclick: go }, 'Открыть терминал')));
+  box.append(h('div', { class: 'card narrow' }, h('h2', {}, 'Подтвердите личность'), h('p', { class: 'muted small' }, 'Доступ к терминалу даёт полный контроль над сервером (root). Подтвердите пароль для открытия сессии.'), err, field('Пароль', pass), field('Код 2FA', totp), h('button', { class: 'primary', onclick: go }, 'Открыть терминал')));
 }
 
 async function startTerm(box, token) {
@@ -687,10 +827,13 @@ function simpleTerm(holder, send) {
   const keymap = { Enter: '\r', Backspace: '\x7f', Tab: '\t', Escape: '\x1b', ArrowUp: '\x1b[A', ArrowDown: '\x1b[B', ArrowRight: '\x1b[C', ArrowLeft: '\x1b[D', Home: '\x1b[H', End: '\x1b[F', Delete: '\x1b[3~', PageUp: '\x1b[5~', PageDown: '\x1b[6~' };
   el.addEventListener('keydown', e => {
     if (e.metaKey) return;
+    // вставка: не перехватываем, чтобы браузер прислал событие paste
+    if ((e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'v') || (e.shiftKey && e.key === 'Insert')) return;
+    if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'c') { e.preventDefault(); navigator.clipboard.writeText(String(getSelection())).catch(() => { }); return; }
     let s = null;
     if (e.ctrlKey && !e.altKey && e.key.length === 1) {
       const c = e.key.toLowerCase().charCodeAt(0);
-      if (c >= 97 && c <= 122) { if (e.key === 'v' && e.shiftKey === false && false) return; s = String.fromCharCode(c - 96); }
+      if (c >= 97 && c <= 122) s = String.fromCharCode(c - 96);
     } else if (keymap[e.key]) s = keymap[e.key];
     else if (e.key.length === 1 && !e.ctrlKey) s = (e.altKey ? '\x1b' : '') + e.key;
     if (s !== null) { e.preventDefault(); send(s); }
@@ -712,112 +855,135 @@ function simpleTerm(holder, send) {
 async function pageFiles(main) {
   let path = '', allowed = [];
   const body = h('div');
-  main.append(h('h1', {}, 'Файловый менеджер'), body);
+  main.append(pageHead('Файлы'), body);
   const join = (a, b) => (a.endsWith('/') ? a : a + '/') + b;
   const parent = p => { const i = p.lastIndexOf('/'); return i <= 0 ? '/' : p.slice(0, i); };
   // переход по пути: всё, что выше разрешённых каталогов, ведёт к их списку
   const open = guard(p => load(p && allowed.some(a => p === a || p.startsWith(a.replace(/\/?$/, '/'))) ? p : ''));
+  const ask = (title, label, value, okLabel, fn) => { const n = h('input', { value }); modal(title, field(label, n), [{ label: 'Отмена' }, { label: okLabel, primary: true, onclick: async () => { await fn(n.value); load(); } }]); };
   async function load(p) {
     path = p ?? path;
     const r = await api('GET', '/files?path=' + encodeURIComponent(path));
     const roots = r.roots || [];
     if (!path) allowed = roots.map(x => x.name);
-    const crumbs = path ? h('div', { class: 'crumbs row small' }, h('a', { onclick: () => load('') }, '⌂'), path.split('/').filter(Boolean).map((seg, i, arr) => [h('span', { class: 'muted' }, '/'), h('a', { onclick: () => open('/' + arr.slice(0, i + 1).join('/')) }, seg)])) : h('div', { class: 'muted small' }, 'Разрешённые каталоги');
-    const rows = path ? [h('tr', {}, h('td', { colspan: 4 }, h('a', { class: 'crumbs', onclick: () => open(allowed.includes(path) ? '' : parent(path)) }, '↑ ..')))] : [];
+    const crumbs = h('div', { class: 'crumbs row' }, h('a', { onclick: () => load('') }, 'Каталоги'),
+      path.split('/').filter(Boolean).map((seg, i, arr) => [h('span', { class: 'muted' }, '/'), h('a', { onclick: () => open('/' + arr.slice(0, i + 1).join('/')) }, seg)]));
     const inputFile = h('input', { type: 'file', multiple: true, style: 'display:none', onchange: guard(async e => { const fd = new FormData(); for (const f of e.target.files) fd.append('file', f); const rr = await fetch('/api/files/upload?dir=' + encodeURIComponent(path), { method: 'POST', headers: { 'X-Requested-With': 'gsp' }, body: fd }); const j = await rr.json(); if (!rr.ok) throw new Error(j.error); toast('Загружено файлов: ' + j.files); load(); }) });
-    const tools = path ? h('div', { class: 'row', style: 'margin:10px 0' },
-      h('button', { class: 'sm', onclick: () => { const n = h('input', { placeholder: 'имя каталога' }); modal('Новый каталог', field('Имя', n), [{ label: 'Отмена' }, { label: 'Создать', primary: true, onclick: async () => { await api('POST', '/files/mkdir', { path: join(path, n.value) }); load(); } }]); } }, '+ Каталог'),
-      h('button', { class: 'sm', onclick: () => { const n = h('input', { placeholder: 'file.txt' }); modal('Новый файл', field('Имя', n), [{ label: 'Отмена' }, { label: 'Создать', primary: true, onclick: async () => { await api('PUT', '/files/write', { path: join(path, n.value), content: '' }); load(); } }]); } }, '+ Файл'),
-      h('button', { class: 'sm', onclick: () => inputFile.click() }, '⇧ Загрузить'), inputFile) : null;
+    const tools = path ? h('div', { class: 'row' },
+      h('button', { class: 'sm', onclick: () => ask('Новый каталог', 'Имя', '', 'Создать', v => api('POST', '/files/mkdir', { path: join(path, v) })) }, '+ Каталог'),
+      h('button', { class: 'sm', onclick: () => ask('Новый файл', 'Имя', '', 'Создать', v => api('PUT', '/files/write', { path: join(path, v), content: '' })) }, '+ Файл'),
+      h('button', { class: 'sm primary', onclick: () => inputFile.click() }, '⇧ Загрузить'), inputFile) : null;
+    const rows = path ? [h('tr', {}, h('td', { colspan: 4 }, h('a', { class: 'link', onclick: () => open(allowed.includes(path) ? '' : parent(path)) }, '↑ ..')))] : [];
     const entries = path ? r.entries : roots.map(x => ({ name: x.name, is_dir: true, abs: true }));
     entries.forEach(e => {
       const full = e.abs ? e.name : join(path, e.name);
-      rows.push(h('tr', {}, h('td', {}, e.is_dir ? h('a', { class: 'crumbs', onclick: () => load(full) }, '📁 ' + e.name) : h('a', { class: 'crumbs', onclick: () => edit(full) }, '📄 ' + e.name)),
+      rows.push(h('tr', { 'data-name': e.name },
+        h('td', {}, h('a', { class: 'link', onclick: () => e.is_dir ? load(full) : edit(full) }, (e.is_dir ? '📁 ' : '📄 ') + e.name)),
         h('td', { class: 'muted small' }, e.is_dir ? '' : fmtBytes(e.size)), h('td', { class: 'muted small mono' }, e.mode || ''),
-        h('td', { class: 'row', style: 'justify-content:flex-end' }, e.abs ? null : [
-          e.is_dir ? null : h('a', { class: 'btn sm', href: '/api/files/download?path=' + encodeURIComponent(full), style: 'text-decoration:none' }, '⬇'),
-          h('button', { class: 'sm', onclick: () => { const n = h('input', { value: e.name }); modal('Переименовать', field('Новое имя', n), [{ label: 'Отмена' }, { label: 'OK', primary: true, onclick: async () => { await api('POST', '/files/rename', { from: full, to: join(path, n.value) }); load(); } }]); } }, '✎'),
-          h('button', { class: 'sm danger', onclick: () => confirmBox('Удалить ' + full + '?', async () => { await api('DELETE', '/files?path=' + encodeURIComponent(full)); load(); }) }, '🗑')])));
+        e.abs ? h('td') : actionsCell(
+          e.is_dir ? null : h('a', { class: 'btn sm', href: '/api/files/download?path=' + encodeURIComponent(full) }, 'Скачать'),
+          h('button', { class: 'sm', onclick: () => ask('Переименовать', 'Новое имя', e.name, 'OK', v => api('POST', '/files/rename', { from: full, to: join(path, v) })) }, 'Переименовать'),
+          h('button', { class: 'sm danger', onclick: () => confirmBox('Удалить ' + full + '?', async () => { await api('DELETE', '/files?path=' + encodeURIComponent(full)); load(); }) }, 'Удалить'))));
     });
-    body.replaceChildren(h('div', { class: 'card' }, crumbs, tools, h('table', {}, h('tbody', {}, rows))));
+    body.replaceChildren(h('div', { class: 'card' }, h('div', { class: 'row sp gap-b' }, crumbs, tools), table(null, rows, 'Каталог пуст')));
   }
   async function edit(full) {
     let content;
     try { content = (await api('GET', '/files/read?path=' + encodeURIComponent(full))).content; } catch (e) { return toast(e.message, true); }
-    const ta = h('textarea', { spellcheck: 'false', style: 'min-height:55vh' }); ta.value = content;
-    modal(full, ta, [{ label: 'Закрыть' }, { label: 'Сохранить', primary: true, sticky: true, onclick: async () => { await api('PUT', '/files/write', { path: full, content: ta.value }); toast('Сохранено'); return false; } }], true);
+    const ta = h('textarea', { spellcheck: 'false', class: 'tall' }); ta.value = content;
+    const save = async () => { await api('PUT', '/files/write', { path: full, content: ta.value }); toast('Сохранено'); return false; };
+    ta.addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && e.code === 'KeyS') { e.preventDefault(); guard(save)(); } });
+    modal(full, ta, [{ label: 'Закрыть' }, { label: 'Сохранить', primary: true, sticky: true, onclick: save }], true);
   }
   await load('');
 }
 
-
-// ---------- Аккаунты для входа на сайты ----------
-function siteUsersCard(main) {
-  const card = h('div', { class: 'card' });
-  const load = async () => {
-    const list = await api('GET', '/siteusers');
-    card.replaceChildren(
-      h('div', { class: 'row sp' }, h('h2', {}, 'Аккаунты для сайтов'), h('button', { class: 'primary sm', onclick: () => {
-        const n = h('input', { autocomplete: 'off' }), p = h('input', { type: 'password', autocomplete: 'new-password' });
-        modal('Новый аккаунт для сайтов', h('div', {}, field('Логин', n), field('Пароль (≥8 символов)', p)),
-          [{ label: 'Отмена' }, { label: 'Создать', primary: true, onclick: async () => { await api('POST', '/siteusers', { username: n.value, password: p.value }); load(); } }]);
-      } }, '+ Аккаунт')),
-      h('p', { class: 'muted small' }, 'Общий список: любой из этих аккаунтов может войти на любой сайт, у которого включена «Защита входом» (Веб-сайты → Изменить). К самой панели эти аккаунты доступа не дают.'),
-      list.length ? h('table', {}, h('tbody', {}, list.map(x => h('tr', {},
-        h('td', {}, x.username), h('td', { class: 'muted small' }, fmtDate(x.created)),
-        h('td', { class: 'row', style: 'justify-content:flex-end' },
-          h('button', { class: 'sm', onclick: () => {
-            const p = h('input', { type: 'password', autocomplete: 'new-password' });
-            modal('Новый пароль для ' + x.username, field('Пароль (≥8 символов)', p), [{ label: 'Отмена' }, { label: 'Сменить', primary: true, onclick: async () => { await api('POST', '/siteusers/' + x.id + '/password', { password: p.value }); toast('Пароль изменён, старые сессии завершены'); } }]);
-          } }, 'Пароль'),
-          h('button', { class: 'sm danger', onclick: () => confirmBox('Удалить аккаунт ' + x.username + '? Он сразу потеряет доступ ко всем сайтам.', async () => { await api('DELETE', '/siteusers/' + x.id); load(); }) }, 'Удалить')))))) : h('div', { class: 'muted' }, 'Аккаунтов пока нет'));
-  };
-  load().catch(e => card.replaceChildren(h('div', { class: 'err-box' }, e.message)));
-  main.append(card);
+// ---------- Настройки ----------
+async function pageSettings(main, sub) {
+  const items = SETTINGS.filter(x => !x[2] || isAdmin());
+  const tab = (items.find(x => x[0] === sub) || items[0])[0];
+  const body = h('div');
+  main.append(pageHead('Настройки'), h('div', { class: 'seg versions' }, items.map(([k, l]) => h('button', { class: k === tab ? 'on' : '', 'data-key': k, onclick: () => goTo('settings/' + k) }, l))), body);
+  ({ profile: profileCard, updates: updateCard, gate: siteUsersCard, users: usersCard, audit: auditCard })[tab](body);
 }
 
-// ---------- Настройки ----------
-async function pageSettings(main) {
+function profileCard(main) {
   const u = ME.user;
-  const old = h('input', { type: 'password' }), nw = h('input', { type: 'password' });
-  main.append(h('h1', {}, 'Настройки'),
-    h('div', { class: 'card' }, h('h2', {}, 'Смена пароля'), h('div', { class: 'grid' }, field('Текущий пароль', old), field('Новый пароль (≥10 символов)', nw)),
-      h('button', { class: 'primary', onclick: guard(async () => { await api('POST', '/me/password', { old: old.value, new: nw.value }); old.value = nw.value = ''; toast('Пароль изменён'); }) }, 'Изменить')));
-  const tf = h('div', { class: 'card' });
+  const old = h('input', { type: 'password', autocomplete: 'current-password' }), nw = h('input', { type: 'password', autocomplete: 'new-password' });
+  main.append(h('div', { class: 'card narrow' }, h('h2', {}, 'Смена пароля'), h('p', { class: 'muted small' }, 'Вы вошли как ' + u.username + ' (' + u.role + '). Смена пароля завершит другие сессии.'),
+    field('Текущий пароль', old), field('Новый пароль (от 10 символов)', nw),
+    h('button', { class: 'primary', onclick: guard(async () => { await api('POST', '/me/password', { old: old.value, new: nw.value }); old.value = nw.value = ''; toast('Пароль изменён'); }) }, 'Изменить')));
+  const tf = h('div', { class: 'card narrow' });
   const drawTF = () => {
     if (u.totp_enabled) {
       const pw = h('input', { type: 'password' }), code = h('input', { maxlength: 6, inputmode: 'numeric' });
-      tf.replaceChildren(h('h2', {}, 'Двухфакторная аутентификация'), h('p', {}, h('span', { class: 'badge ok' }, 'включена')), h('div', { class: 'grid' }, field('Пароль', pw), field('Код из приложения', code)),
+      tf.replaceChildren(h('h2', {}, 'Двухфакторная аутентификация'), h('p', {}, badge('включена', 'ok')), field('Пароль', pw), field('Код из приложения', code),
         h('button', { class: 'danger', onclick: guard(async () => { await api('POST', '/me/2fa/disable', { password: pw.value, code: code.value }); u.totp_enabled = false; drawTF(); }) }, 'Отключить 2FA'));
     } else {
       tf.replaceChildren(h('h2', {}, 'Двухфакторная аутентификация (TOTP)'), h('p', { class: 'muted' }, 'Google Authenticator, Aegis и др.'),
         h('button', { class: 'primary', onclick: guard(async () => {
           const r = await api('POST', '/me/2fa/setup'); const code = h('input', { maxlength: 6, inputmode: 'numeric' });
-          tf.replaceChildren(h('h2', {}, 'Настройка 2FA'), h('p', {}, 'Добавьте ключ вручную в приложение-аутентификатор:'), h('pre', { class: 'log' }, r.secret), h('p', { class: 'small muted mono', style: 'word-break:break-all' }, r.uri), field('Код из приложения', code),
+          tf.replaceChildren(h('h2', {}, 'Настройка 2FA'), h('p', {}, 'Добавьте ключ вручную в приложение-аутентификатор:'), h('pre', { class: 'log' }, r.secret), h('p', { class: 'small muted mono wrap' }, r.uri), field('Код из приложения', code),
             h('button', { class: 'primary', onclick: guard(async () => { await api('POST', '/me/2fa/enable', { code: code.value }); u.totp_enabled = true; drawTF(); toast('2FA включена'); }) }, 'Подтвердить и включить'));
         }) }, 'Включить 2FA'));
     }
   };
   drawTF(); main.append(tf);
-  if (u.role !== 'admin') return;
-  updateCard(main);
-  siteUsersCard(main);
-  const ub = h('div', { class: 'card' }), ab = h('div', { class: 'card' });
-  main.append(ub, ab);
-  const loadUsers = async () => {
-    const list = await api('GET', '/users');
-    ub.replaceChildren(h('div', { class: 'row sp' }, h('h2', {}, 'Пользователи'), h('button', { class: 'primary sm', onclick: () => {
-      const n = h('input'), p = h('input', { type: 'password' }), r = h('select', {}, h('option', { value: 'viewer' }, 'viewer (только чтение)'), h('option', { value: 'admin' }, 'admin'));
-      modal('Новый пользователь', h('div', {}, field('Логин', n), field('Пароль (≥10 символов)', p), field('Роль', r)), [{ label: 'Отмена' }, { label: 'Создать', primary: true, onclick: async () => { await api('POST', '/users', { username: n.value, password: p.value, role: r.value }); loadUsers(); } }]);
-    } }, '+ Пользователь')),
-      h('table', {}, h('tbody', {}, list.map(x => h('tr', {}, h('td', {}, x.username), h('td', {}, h('span', { class: 'badge' }, x.role)), h('td', {}, x.totp_enabled ? h('span', { class: 'badge ok' }, '2FA') : ''), h('td', { style: 'text-align:right' }, x.id === u.id ? null : h('button', { class: 'sm danger', onclick: () => confirmBox('Удалить ' + x.username + '?', async () => { await api('DELETE', '/users/' + x.id); loadUsers(); }) }, 'Удалить')))))));
-  };
-  const loadAudit = async () => {
-    const list = await api('GET', '/audit');
-    ab.replaceChildren(h('div', { class: 'row sp' }, h('h2', {}, 'Журнал аудита'), h('button', { class: 'sm', onclick: loadAudit }, 'Обновить')),
-      h('table', {}, h('thead', {}, h('tr', {}, ['Время', 'Пользователь', 'IP', 'Действие', 'Детали'].map(x => h('th', {}, x)))), h('tbody', {}, list.map(a => h('tr', {}, h('td', { class: 'small' }, fmtDate(a.time)), h('td', {}, a.user), h('td', { class: 'mono small' }, a.ip), h('td', { class: 'mono small' }, a.action), h('td', { class: 'small muted' }, a.detail))))));
-  };
-  await Promise.all([loadUsers(), loadAudit()]);
 }
 
+// общая карточка списка аккаунтов
+function accountsCard(main, { title, note, url, addTitle, fields, columns, actions }) {
+  const card = h('div', { class: 'card' });
+  const load = async () => {
+    const list = await api('GET', url);
+    card.replaceChildren(
+      h('div', { class: 'row sp' }, h('h2', {}, title), h('button', { class: 'primary sm', onclick: () => {
+        const f = fields();
+        modal(addTitle, h('div', {}, f.map(x => field(x.label, x.input))), [{ label: 'Отмена' }, { label: 'Создать', primary: true, onclick: async () => { await api('POST', url, Object.fromEntries(f.map(x => [x.key, x.input.value]))); load(); } }]);
+      } }, '+ Добавить')),
+      note ? h('p', { class: 'muted small' }, note) : '',
+      table(null, list.map(x => h('tr', { 'data-user': x.username }, columns(x), actionsCell(actions(x, load)))), 'Аккаунтов пока нет'));
+  };
+  load().catch(e => card.replaceChildren(h('div', { class: 'err-box' }, e.message)));
+  main.append(card);
+}
+
+function siteUsersCard(main) {
+  accountsCard(main, {
+    title: 'Аккаунты для сайтов', addTitle: 'Новый аккаунт для сайтов', url: '/siteusers',
+    note: 'Любой из этих аккаунтов может войти на любой сайт с включённой «Защитой входом». К самой панели они доступа не дают.',
+    fields: () => [{ key: 'username', label: 'Логин', input: h('input', { autocomplete: 'off', name: 'username' }) }, { key: 'password', label: 'Пароль (от 8 символов)', input: h('input', { type: 'password', autocomplete: 'new-password', name: 'password' }) }],
+    columns: x => [h('td', {}, x.username), h('td', { class: 'muted small' }, fmtDate(x.created))],
+    actions: (x, load) => [
+      h('button', { class: 'sm', onclick: () => { const p = h('input', { type: 'password', autocomplete: 'new-password' }); modal('Новый пароль для ' + x.username, field('Пароль (от 8 символов)', p), [{ label: 'Отмена' }, { label: 'Сменить', primary: true, onclick: async () => { await api('POST', '/siteusers/' + x.id + '/password', { password: p.value }); toast('Пароль изменён, старые сессии завершены'); } }]); } }, 'Пароль'),
+      h('button', { class: 'sm danger', onclick: () => confirmBox('Удалить аккаунт ' + x.username + '? Он сразу потеряет доступ ко всем сайтам.', async () => { await api('DELETE', '/siteusers/' + x.id); load(); }) }, 'Удалить')],
+  });
+}
+
+function usersCard(main) {
+  accountsCard(main, {
+    title: 'Пользователи панели', addTitle: 'Новый пользователь', url: '/users',
+    fields: () => [{ key: 'username', label: 'Логин', input: h('input', { name: 'username' }) }, { key: 'password', label: 'Пароль (от 10 символов)', input: h('input', { type: 'password', name: 'password' }) },
+      { key: 'role', label: 'Роль', input: h('select', {}, h('option', { value: 'viewer' }, 'viewer (только чтение)'), h('option', { value: 'admin' }, 'admin')) }],
+    columns: x => [h('td', {}, x.username), h('td', {}, badge(x.role), x.totp_enabled ? h('span', { class: 'gap-l' }, badge('2FA', 'ok')) : null)],
+    actions: (x, load) => [x.id === ME.user.id ? null : h('button', { class: 'sm danger', onclick: () => confirmBox('Удалить ' + x.username + '?', async () => { await api('DELETE', '/users/' + x.id); load(); }) }, 'Удалить')],
+  });
+}
+
+function auditCard(main) {
+  const card = h('div', { class: 'card' }), list = h('div');
+  const search = h('input', { type: 'search', class: 'filter', placeholder: 'Фильтр по действию, пользователю, IP…', 'aria-label': 'Фильтр журнала' });
+  let rows = [];
+  const draw = () => {
+    const q = search.value.trim().toLowerCase();
+    list.replaceChildren(table(['Время', 'Пользователь', 'IP', 'Действие', 'Детали'], rows.filter(a => [a.user, a.ip, a.action, a.detail].join(' ').toLowerCase().includes(q))
+      .map(a => h('tr', {}, h('td', { class: 'small' }, fmtDate(a.time)), h('td', {}, a.user), h('td', { class: 'mono small' }, a.ip), h('td', { class: 'mono small' }, a.action), h('td', { class: 'small muted wrap' }, a.detail))), 'Записей нет'));
+  };
+  const load = guard(async () => { rows = await api('GET', '/audit') || []; draw(); });
+  search.addEventListener('input', draw);
+  card.append(h('div', { class: 'row sp gap-b' }, search, h('button', { class: 'sm', onclick: load }, 'Обновить')), list);
+  main.append(card); load();
+}
+
+// ---------- запуск ----------
 boot();
