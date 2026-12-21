@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -72,22 +73,9 @@ func main() {
 
 	bootstrapAdmin(cfg, st)
 
-	if _, err := os.Stat(cfg.TLSCert); err != nil {
-		hosts := []string{"localhost", "127.0.0.1", "::1"}
-		if h, err := os.Hostname(); err == nil {
-			hosts = append(hosts, h)
-		}
-		if addrs, err := net.InterfaceAddrs(); err == nil {
-			for _, a := range addrs {
-				if ipn, ok := a.(*net.IPNet); ok {
-					hosts = append(hosts, ipn.IP.String())
-				}
-			}
-		}
-		if err := pki.SelfSigned(cfg.TLSCert, cfg.TLSKey, hosts); err != nil {
-			log.Fatalf("tls: %v", err)
-		}
-		log.Printf("создан самоподписанный сертификат панели: %s", cfg.TLSCert)
+	certs := &panelCert{cfg: cfg}
+	if _, err := certs.get(nil); err != nil {
+		log.Fatalf("tls: %v", err)
 	}
 
 	app, err := web.New(&cfg, st, ui.FS())
@@ -104,7 +92,7 @@ func main() {
 		Handler:           app.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
-		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: certs.get},
 	}
 	go func() {
 		<-ctx.Done()
@@ -116,9 +104,56 @@ func main() {
 		log.Printf("ВНИМАНИЕ: режим dry_run — изменяющие команды не выполняются")
 	}
 	log.Printf("GoServerPanel %s: https://%s", update.Current, cfg.Listen)
-	if err := srv.ListenAndServeTLS(cfg.TLSCert, cfg.TLSKey); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := srv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
+}
+
+// panelCert отдаёт сертификат панели и раз в сутки проверяет, не пора ли перевыпустить самоподписанный.
+type panelCert struct {
+	cfg     config.Config
+	mu      sync.Mutex
+	cert    *tls.Certificate
+	checked time.Time
+}
+
+func (p *panelCert) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cert != nil && time.Since(p.checked) < 24*time.Hour {
+		return p.cert, nil
+	}
+	_, statErr := os.Stat(p.cfg.TLSCert)
+	if statErr != nil || pki.SelfSignedExpiring(p.cfg.TLSCert) {
+		if err := pki.SelfSigned(p.cfg.TLSCert, p.cfg.TLSKey, localHosts()); err != nil {
+			return nil, err
+		}
+		log.Printf("создан самоподписанный сертификат панели: %s", p.cfg.TLSCert)
+	}
+	c, err := tls.LoadX509KeyPair(p.cfg.TLSCert, p.cfg.TLSKey)
+	if err != nil {
+		if p.cert != nil {
+			return p.cert, nil
+		}
+		return nil, err
+	}
+	p.cert, p.checked = &c, time.Now()
+	return p.cert, nil
+}
+
+func localHosts() []string {
+	hosts := []string{"localhost", "127.0.0.1", "::1"}
+	if h, err := os.Hostname(); err == nil {
+		hosts = append(hosts, h)
+	}
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range addrs {
+			if ipn, ok := a.(*net.IPNet); ok {
+				hosts = append(hosts, ipn.IP.String())
+			}
+		}
+	}
+	return hosts
 }
 
 // bootstrapAdmin создаёт первого администратора со случайным паролем.

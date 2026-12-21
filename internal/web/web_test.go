@@ -514,3 +514,39 @@ func TestSiteGate(t *testing.T) {
 		t.Errorf("remote access to gate must be 404, got %d", rec.Code)
 	}
 }
+
+func TestPasswordChangeEndsOtherSessions(t *testing.T) {
+	e := newEnv(t)
+	stolen, mine := e.login("admin"), e.login("admin")
+	code, _, cookies := e.call("POST", "/api/me/password", map[string]string{"old": "Sup3rSecretPass", "new": "AnotherPass123"}, mine, nil)
+	if code != 200 || len(cookies) == 0 {
+		t.Fatalf("change: %d", code)
+	}
+	if code, _, _ := e.call("GET", "/api/me", nil, stolen, nil); code != 401 {
+		t.Errorf("old session must die: %d", code)
+	}
+	if code, _, _ := e.call("GET", "/api/me", nil, cookies[0], nil); code != 200 {
+		t.Errorf("current session must continue: %d", code)
+	}
+}
+
+func TestLogoutSurvivesRestart(t *testing.T) {
+	e := newEnv(t)
+	c := e.login("admin")
+	e.call("POST", "/api/logout", nil, c, nil)
+	st, err := store.Open(filepath.Join(e.cfg.DataDir, "panel.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := New(&e.cfg, st, fstest.MapFS{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.app.Store = st
+	srv := httptest.NewServer(app.Handler())
+	defer srv.Close()
+	e.srv = srv
+	if code, _, _ := e.call("GET", "/api/me", nil, c, nil); code != 401 {
+		t.Errorf("revoked token accepted after restart: %d", code)
+	}
+}

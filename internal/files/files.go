@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -58,6 +59,10 @@ func (m *Manager) Resolve(p string) (string, error) {
 			p = filepath.Join(ev, rest)
 			break
 		}
+		// Ссылка есть, но не разрешается (цели нет): запись по ней ушла бы куда угодно.
+		if st, err := os.Lstat(probe); err == nil && st.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("битая символическая ссылка: можно только удалить или переименовать её")
+		}
 		parent := filepath.Dir(probe)
 		if parent == probe {
 			return "", errors.New("путь недоступен")
@@ -80,6 +85,27 @@ func (m *Manager) isRoot(p string) bool {
 		}
 	}
 	return false
+}
+
+// resolveEntry — путь к самой записи каталога: ссылки в родителях разрешаются,
+// последняя — нет, чтобы удаление и переименование не затрагивали цель ссылки.
+func (m *Manager) resolveEntry(p string) (string, error) {
+	if p == "" || !filepath.IsAbs(p) {
+		return "", errors.New("нужен абсолютный путь")
+	}
+	p = filepath.Clean(p)
+	if m.isRoot(p) {
+		return "", errors.New("нельзя изменить корневой каталог")
+	}
+	dir, err := m.Resolve(filepath.Dir(p))
+	if err != nil {
+		return "", err
+	}
+	entry := filepath.Join(dir, filepath.Base(p))
+	if m.isRoot(entry) {
+		return "", errors.New("нельзя изменить корневой каталог")
+	}
+	return entry, nil
 }
 
 func (m *Manager) List(p string) ([]Entry, error) {
@@ -148,7 +174,15 @@ func (m *Manager) Write(p, content string) error {
 		}
 		mode = st.Mode().Perm()
 	}
-	return os.WriteFile(rp, []byte(content), mode)
+	f, err := os.OpenFile(rp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, mode)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(content)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 func (m *Manager) Mkdir(p string) error {
@@ -160,27 +194,21 @@ func (m *Manager) Mkdir(p string) error {
 }
 
 func (m *Manager) Delete(p string) error {
-	rp, err := m.Resolve(p)
+	rp, err := m.resolveEntry(p)
 	if err != nil {
 		return err
-	}
-	if m.isRoot(rp) {
-		return errors.New("нельзя удалить корневой каталог")
 	}
 	return os.RemoveAll(rp)
 }
 
 func (m *Manager) Rename(from, to string) error {
-	a, err := m.Resolve(from)
+	a, err := m.resolveEntry(from)
 	if err != nil {
 		return err
 	}
-	b, err := m.Resolve(to)
+	b, err := m.resolveEntry(to)
 	if err != nil {
 		return err
-	}
-	if m.isRoot(a) {
-		return errors.New("нельзя переименовать корневой каталог")
 	}
 	if _, err := os.Lstat(b); err == nil {
 		return errors.New("целевой путь уже существует")
@@ -200,7 +228,7 @@ func (m *Manager) Upload(dir, name string, r io.Reader) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o644)
 	if err != nil {
 		return err
 	}

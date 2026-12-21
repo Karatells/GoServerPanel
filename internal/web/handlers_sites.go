@@ -249,19 +249,47 @@ func (a *App) handleSiteDelete(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	})
+	warning := ""
 	if r.URL.Query().Get("purge") == "1" && s.Root != "" {
-		// удаляем каталог сайта только внутри www_root
-		base := filepath.Join(a.Cfg.WWWRoot, s.Domain)
-		target := s.Root
-		if strings.HasPrefix(s.Root, base+string(filepath.Separator)) {
-			target = base
-		}
-		if strings.HasPrefix(target, filepath.Clean(a.Cfg.WWWRoot)+string(filepath.Separator)) {
-			_ = os.RemoveAll(target)
-		}
+		warning = a.purgeSite(s)
 	}
 	a.audit(r, "site.delete", s.Domain)
-	writeJSON(w, 200, map[string]any{"ok": true})
+	writeJSON(w, 200, map[string]any{"ok": true, "warning": warning})
+}
+
+// purgeSite удаляет файлы уже удалённого сайта: только внутри www_root и только
+// если каталог не пересекается с корнями других сайтов.
+func (a *App) purgeSite(s store.Site) string {
+	www := filepath.Clean(a.Cfg.WWWRoot)
+	inside := func(dir, p string) bool { return p == dir || strings.HasPrefix(p, dir+string(filepath.Separator)) }
+	var others []string
+	a.Store.View(func(d *store.Data) {
+		for _, o := range d.Sites {
+			if o.Root != "" {
+				others = append(others, filepath.Clean(o.Root))
+			}
+		}
+	})
+	candidates := []string{filepath.Clean(s.Root)}
+	if base := filepath.Join(www, s.Domain); inside(base, candidates[0]) {
+		candidates = append([]string{base}, candidates...)
+	}
+next:
+	for _, target := range candidates {
+		if target == www || !inside(www, target) {
+			continue
+		}
+		for _, o := range others {
+			if inside(target, o) || inside(o, target) {
+				continue next
+			}
+		}
+		if err := os.RemoveAll(target); err != nil {
+			return "не удалось удалить файлы: " + err.Error()
+		}
+		return ""
+	}
+	return "файлы оставлены: каталог используется другим сайтом или находится вне " + www
 }
 
 func (a *App) handleSiteConfigGet(w http.ResponseWriter, r *http.Request) {

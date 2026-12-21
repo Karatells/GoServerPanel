@@ -46,7 +46,7 @@ func TestRender(t *testing.T) {
 		"listen 443 ssl http2;", "ssl_certificate /c.pem;",
 		"fastcgi_pass unix:/run/php/php8.3-fpm.sock;",
 		"proxy_pass http://127.0.0.1:3000;", "proxy_set_header Upgrade $http_upgrade;",
-		"upstream gsp_example_com_1 {", "least_conn;", "server 10.0.0.2:80;", "proxy_pass http://gsp_example_com_1;",
+		"upstream gsp_example.com_1 {", "least_conn;", "server 10.0.0.2:80;", "proxy_pass http://gsp_example.com_1;",
 		"try_files $uri $uri/ /index.php?$args;", "expires 30d;",
 	} {
 		if !strings.Contains(out, want) {

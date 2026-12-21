@@ -114,9 +114,19 @@ func Load(path string) (Config, error) {
 			*dst = v[0]
 		}
 	}
+	var boolErr error
 	boolean := func(key string, dst *bool) {
-		if v, ok := kv[key]; ok && len(v) == 1 {
-			*dst, _ = strconv.ParseBool(v[0])
+		v, ok := kv[key]
+		if !ok || len(v) != 1 {
+			return
+		}
+		switch strings.ToLower(v[0]) {
+		case "true", "yes", "on", "1":
+			*dst = true
+		case "false", "no", "off", "0":
+			*dst = false
+		default:
+			boolErr = fmt.Errorf("%s: %s: ожидалось true или false, а не %q", path, key, v[0])
 		}
 	}
 	str("listen", &c.Listen)
@@ -136,6 +146,9 @@ func Load(path string) (Config, error) {
 	boolean("update_check", &c.UpdateCheck)
 	boolean("dry_run", &c.DryRun)
 	boolean("terminal_enabled", &c.TerminalEnabled)
+	if boolErr != nil {
+		return c, boolErr
+	}
 	if v, ok := kv["session_hours"]; ok && len(v) == 1 {
 		if h, err := strconv.Atoi(v[0]); err == nil && h > 0 {
 			c.SessionHours = h

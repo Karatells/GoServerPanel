@@ -37,6 +37,8 @@ const (
 	// LegacyCAID — идентификатор CA, созданного версиями панели с единственным CA.
 	LegacyCAID = "default"
 	maxPEMSize = 64 << 10
+
+	selfSignedOrg = "GoServerPanel (self-signed)"
 )
 
 var idRe = regexp.MustCompile(`^[a-z0-9]{1,32}$`)
@@ -595,6 +597,17 @@ func isHex(s string) bool {
 	return true
 }
 
+// SelfSignedExpiring сообщает, что это самоподписанный сертификат панели и он истекает в пределах 30 дней.
+// Пользовательские сертификаты не трогаются.
+func SelfSignedExpiring(certPath string) bool {
+	c, err := readCert(certPath)
+	if err != nil {
+		return false
+	}
+	ours := len(c.Subject.Organization) == 1 && c.Subject.Organization[0] == selfSignedOrg
+	return ours && time.Until(c.NotAfter) < 30*24*time.Hour
+}
+
 // SelfSigned создаёт самоподписанный сертификат для HTTPS самой панели (ECDSA P-256).
 func SelfSigned(certPath, keyPath string, hosts []string) error {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -607,7 +620,7 @@ func SelfSigned(certPath, keyPath string, hosts []string) error {
 	}
 	tpl := &x509.Certificate{
 		SerialNumber:          serial,
-		Subject:               pkix.Name{CommonName: "GoServerPanel", Organization: []string{"GoServerPanel (self-signed)"}},
+		Subject:               pkix.Name{CommonName: "GoServerPanel", Organization: []string{selfSignedOrg}},
 		NotBefore:             time.Now().Add(-5 * time.Minute),
 		NotAfter:              time.Now().AddDate(2, 0, 0),
 		KeyUsage:              x509.KeyUsageDigitalSignature,

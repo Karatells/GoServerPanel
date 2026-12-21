@@ -31,7 +31,7 @@ func (a *App) findUserByName(name string) (u store.User, ok bool) {
 
 func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 	ip := clientIP(r)
-	if a.locked(ip) {
+	if !a.attemptAllowed(ip) {
 		fail(w, 429, "слишком много попыток входа, повторите через 5 минут")
 		return
 	}
@@ -42,51 +42,61 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 	u, ok := a.findUserByName(in.Username)
 	if !ok {
 		auth.DummyVerify()
-		a.recordFail(ip)
 		a.audit(r, "login.fail", in.Username)
 		fail(w, 401, "неверный логин или пароль")
 		return
 	}
 	if !auth.VerifyPassword(in.Password, u.PassHash) {
-		a.recordFail(ip)
 		a.audit(r, "login.fail", in.Username)
 		fail(w, 401, "неверный логин или пароль")
 		return
 	}
 	if u.TOTPEnabled {
 		if in.TOTP == "" {
+			a.refundAttempt(ip)
 			writeJSON(w, 401, map[string]any{"error": "введите код двухфакторной аутентификации", "need_totp": true})
 			return
 		}
 		if !auth.VerifyTOTP(u.TOTPSecret, in.TOTP, time.Now()) {
-			a.recordFail(ip)
 			a.audit(r, "login.fail", in.Username+" (2FA)")
 			fail(w, 401, "неверный код 2FA")
 			return
 		}
 	}
 	a.clearFails(ip)
-	var secret string
-	a.Store.View(func(d *store.Data) { secret = d.JWTSecret })
-	exp := time.Now().Add(time.Duration(a.Cfg.SessionHours) * time.Hour)
-	tok := auth.SignJWT([]byte(secret), auth.Claims{Sub: u.ID, Name: u.Username, Role: u.Role, Exp: exp.Unix(), JTI: auth.RandomString(16)})
-	http.SetCookie(w, &http.Cookie{Name: "gsp_session", Value: tok, Path: "/", Expires: exp, HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode})
+	a.startSession(w, r, u)
 	r = r.WithContext(context.WithValue(r.Context(), ctxKey{}, u))
 	a.audit(r, "login", "")
 	writeJSON(w, 200, map[string]any{"user": u})
 }
 
+// startSession выдаёт cookie сессии, привязанную к текущему паролю пользователя.
+func (a *App) startSession(w http.ResponseWriter, r *http.Request, u store.User) {
+	var secret string
+	a.Store.View(func(d *store.Data) { secret = d.JWTSecret })
+	exp := time.Now().Add(time.Duration(a.Cfg.SessionHours) * time.Hour)
+	tok := auth.SignJWT([]byte(secret), auth.Claims{Sub: u.ID, Name: u.Username, Role: u.Role, Exp: exp.Unix(), JTI: auth.RandomString(16), PF: passFingerprint(u.PassHash)})
+	http.SetCookie(w, &http.Cookie{Name: "gsp_session", Value: tok, Path: "/", Expires: exp, HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode})
+}
+
 func (a *App) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if _, cl, ok, _ := a.authenticate(r); ok {
-		a.mu.Lock()
-		a.revoked[cl.JTI] = cl.Exp
-		now := time.Now().Unix()
-		for k, e := range a.revoked {
-			if e < now {
-				delete(a.revoked, k)
+		if err := a.Store.Update(func(d *store.Data) error {
+			if d.Revoked == nil {
+				d.Revoked = map[string]int64{}
 			}
+			now := time.Now().Unix()
+			for k, e := range d.Revoked {
+				if e < now {
+					delete(d.Revoked, k)
+				}
+			}
+			d.Revoked[cl.JTI] = cl.Exp
+			return nil
+		}); err != nil {
+			fail(w, 500, err.Error())
+			return
 		}
-		a.mu.Unlock()
 	}
 	a.audit(r, "logout", "")
 	http.SetCookie(w, &http.Cookie{Name: "gsp_session", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode})
@@ -132,6 +142,8 @@ func (a *App) handlePassword(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err.Error())
 		return
 	}
+	u.PassHash = h
+	a.startSession(w, r, u) // прочие сессии завершаются, текущая продолжается
 	a.audit(r, "password.change", "")
 	writeJSON(w, 200, map[string]any{"ok": true})
 }

@@ -75,22 +75,32 @@ function jobModal(jobId, title, onDone) {
   const pre = h('pre', { class: 'log' }, 'Подключение…\n');
   const status = h('span', { class: 'badge warn' }, 'выполняется');
   const m = modal(title, h('div', {}, h('div', { class: 'row', style: 'margin-bottom:8px' }, status), pre), [{ label: 'Закрыть' }], true);
-  let finished = false, first = true;
-  const finish = async () => {
-    if (finished) return; finished = true;
+  let finished = false, closed = false, first = true;
+  const done = () => { if (finished) return; finished = true; if (onDone) onDone(); };
+  const show = j => {
+    status.textContent = j.status === 'done' ? 'готово' : j.status === 'failed' ? 'ошибка' : 'выполняется';
+    status.className = 'badge ' + (j.status === 'done' ? 'ok' : j.status === 'failed' ? 'err' : 'warn');
+    pre.textContent = j.output; pre.scrollTop = pre.scrollHeight;
+  };
+  // Запасной опрос: обрыв WebSocket не означает, что задача завершилась
+  let polling = false;
+  const poll = async () => {
+    if (finished || closed) return;
     try {
       const j = await api('GET', '/jobs/' + jobId);
-      status.textContent = j.status === 'done' ? 'готово' : 'ошибка';
-      status.className = 'badge ' + (j.status === 'done' ? 'ok' : 'err');
-      pre.textContent = j.output; pre.scrollTop = pre.scrollHeight;
-    } catch (e) { /* ignore */ }
-    if (onDone) onDone();
+      show(j);
+      if (j.status !== 'running') return done();
+    } catch (e) {
+      if (e.message === 'задача не найдена' || e.message === 'требуется вход') return done();
+    }
+    setTimeout(poll, 1500);
   };
+  const startPoll = () => { if (!polling) { polling = true; poll(); } };
   const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api/jobs/' + jobId + '/ws');
   ws.onmessage = ev => { if (first) { pre.textContent = ''; first = false; } pre.append(ev.data); pre.scrollTop = pre.scrollHeight; };
-  ws.onclose = finish; ws.onerror = finish;
+  ws.onclose = startPoll; ws.onerror = startPoll;
   const origRemove = m.el.remove.bind(m.el);
-  m.el.remove = () => { try { ws.close(); } catch (e) { /* */ } origRemove(); };
+  m.el.remove = () => { closed = true; try { ws.close(); } catch (e) { /* */ } origRemove(); done(); };
 }
 
 // ---------- каркас ----------
@@ -312,7 +322,7 @@ async function pageSites(main) {
   function confirmSiteDelete(s) {
     const purge = check('Также удалить файлы сайта', false);
     modal('Удалить ' + s.domain + '?', h('div', {}, h('p', {}, 'Конфигурация nginx будет удалена.'), purge.el),
-      [{ label: 'Отмена' }, { label: 'Удалить', primary: true, onclick: async () => { await api('DELETE', '/sites/' + s.id + (purge.get() ? '?purge=1' : '')); load(); } }]);
+      [{ label: 'Отмена' }, { label: 'Удалить', primary: true, onclick: async () => { const r = await api('DELETE', '/sites/' + s.id + (purge.get() ? '?purge=1' : '')); if (r.warning) toast(r.warning, true); load(); } }]);
   }
   async function siteForm(s) {
     const isNew = !s;
@@ -700,17 +710,20 @@ function simpleTerm(holder, send) {
 
 // ---------- Файлы ----------
 async function pageFiles(main) {
-  let path = '';
+  let path = '', allowed = [];
   const body = h('div');
   main.append(h('h1', {}, 'Файловый менеджер'), body);
   const join = (a, b) => (a.endsWith('/') ? a : a + '/') + b;
   const parent = p => { const i = p.lastIndexOf('/'); return i <= 0 ? '/' : p.slice(0, i); };
+  // переход по пути: всё, что выше разрешённых каталогов, ведёт к их списку
+  const open = guard(p => load(p && allowed.some(a => p === a || p.startsWith(a.replace(/\/?$/, '/'))) ? p : ''));
   async function load(p) {
     path = p ?? path;
     const r = await api('GET', '/files?path=' + encodeURIComponent(path));
     const roots = r.roots || [];
-    const crumbs = path ? h('div', { class: 'crumbs row small' }, h('a', { onclick: () => load('') }, '⌂'), path.split('/').filter(Boolean).map((seg, i, arr) => [h('span', { class: 'muted' }, '/'), h('a', { onclick: () => load('/' + arr.slice(0, i + 1).join('/')) }, seg)])) : h('div', { class: 'muted small' }, 'Разрешённые каталоги');
-    const rows = path ? [h('tr', {}, h('td', { colspan: 4 }, h('a', { class: 'crumbs', onclick: () => { const up = parent(path); load(roots.length && !up ? '' : up); } }, '↑ ..')))] : [];
+    if (!path) allowed = roots.map(x => x.name);
+    const crumbs = path ? h('div', { class: 'crumbs row small' }, h('a', { onclick: () => load('') }, '⌂'), path.split('/').filter(Boolean).map((seg, i, arr) => [h('span', { class: 'muted' }, '/'), h('a', { onclick: () => open('/' + arr.slice(0, i + 1).join('/')) }, seg)])) : h('div', { class: 'muted small' }, 'Разрешённые каталоги');
+    const rows = path ? [h('tr', {}, h('td', { colspan: 4 }, h('a', { class: 'crumbs', onclick: () => open(allowed.includes(path) ? '' : parent(path)) }, '↑ ..')))] : [];
     const inputFile = h('input', { type: 'file', multiple: true, style: 'display:none', onchange: guard(async e => { const fd = new FormData(); for (const f of e.target.files) fd.append('file', f); const rr = await fetch('/api/files/upload?dir=' + encodeURIComponent(path), { method: 'POST', headers: { 'X-Requested-With': 'gsp' }, body: fd }); const j = await rr.json(); if (!rr.ok) throw new Error(j.error); toast('Загружено файлов: ' + j.files); load(); }) });
     const tools = path ? h('div', { class: 'row', style: 'margin:10px 0' },
       h('button', { class: 'sm', onclick: () => { const n = h('input', { placeholder: 'имя каталога' }); modal('Новый каталог', field('Имя', n), [{ label: 'Отмена' }, { label: 'Создать', primary: true, onclick: async () => { await api('POST', '/files/mkdir', { path: join(path, n.value) }); load(); } }]); } }, '+ Каталог'),

@@ -21,7 +21,7 @@ func (a *App) handleTerminalToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r)
-	if a.locked(ip) {
+	if !a.attemptAllowed(ip) {
 		fail(w, 429, "слишком много попыток, повторите позже")
 		return
 	}
@@ -31,11 +31,11 @@ func (a *App) handleTerminalToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !auth.VerifyPassword(in.Password, u.PassHash) || (u.TOTPEnabled && !auth.VerifyTOTP(u.TOTPSecret, in.TOTP, time.Now())) {
-		a.recordFail(ip)
 		a.audit(r, "terminal.denied", "")
 		fail(w, 403, "неверный пароль или код 2FA")
 		return
 	}
+	a.clearFails(ip)
 	tok := auth.RandomString(32)
 	a.mu.Lock()
 	now := time.Now()

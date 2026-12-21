@@ -45,3 +45,46 @@ func TestTraversalAndSymlinks(t *testing.T) {
 		t.Error("upload with traversal name must be denied")
 	}
 }
+
+func TestSymlinks(t *testing.T) {
+	base := t.TempDir()
+	root, out := filepath.Join(base, "www"), filepath.Join(base, "outside")
+	for _, d := range []string{root, out, filepath.Join(root, "storage")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := New([]string{root})
+	root = m.Roots[0]
+
+	dangling := filepath.Join(root, "dangling")
+	if err := os.Symlink(filepath.Join(out, "new.txt"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Write(dangling, "x"); err == nil {
+		t.Error("write through dangling symlink must fail")
+	}
+	if _, err := os.Stat(filepath.Join(out, "new.txt")); err == nil {
+		t.Error("file created outside of roots")
+	}
+	if err := m.Delete(dangling); err != nil {
+		t.Errorf("delete dangling symlink: %v", err)
+	}
+
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(filepath.Join(root, "storage"), link); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Delete(link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(link); err == nil {
+		t.Error("link must be removed")
+	}
+	if _, err := os.Stat(filepath.Join(root, "storage")); err != nil {
+		t.Error("link target must survive")
+	}
+	if err := m.Delete(root); err == nil {
+		t.Error("root must not be removable")
+	}
+}

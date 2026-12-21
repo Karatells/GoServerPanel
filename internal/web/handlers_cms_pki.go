@@ -94,10 +94,8 @@ func (a *App) handleCMSInstall(w http.ResponseWriter, r *http.Request) {
 
 	j := a.Jobs.Start("Установка "+app.Name+" на "+domain, func(ctx context.Context, w io.Writer) (err error) {
 		var dbName, dbUser, dbPass string
-		dirCreated := false
-		if _, serr := os.Stat(dir); os.IsNotExist(serr) {
-			dirCreated = true
-		}
+		// откат удаляет только то, чего не было до установки
+		created := firstMissing(filepath.Join(a.Cfg.WWWRoot, domain), dir)
 		dbDone := false
 		defer func() {
 			if err == nil {
@@ -108,8 +106,8 @@ func (a *App) handleCMSInstall(w http.ResponseWriter, r *http.Request) {
 				_ = a.DB.DropDatabase(ctx, engine, dbName)
 				_ = a.DB.DropUser(ctx, engine, dbUser)
 			}
-			if dirCreated && !a.Cfg.DryRun {
-				_ = os.RemoveAll(filepath.Join(a.Cfg.WWWRoot, domain))
+			if created != "" && !a.Cfg.DryRun {
+				_ = os.RemoveAll(created)
 			}
 		}()
 
@@ -156,6 +154,16 @@ func (a *App) handleCMSInstall(w http.ResponseWriter, r *http.Request) {
 	})
 	a.audit(r, "cms.install", app.ID+" → "+domain)
 	a.jobResp(w, j.ID)
+}
+
+// firstMissing возвращает первый из путей (от внешнего к вложенному), которого нет на диске.
+func firstMissing(paths ...string) string {
+	for _, p := range paths {
+		if _, err := os.Lstat(p); os.IsNotExist(err) {
+			return p
+		}
+	}
+	return ""
 }
 
 // ---------- PKI ----------

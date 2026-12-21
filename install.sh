@@ -17,6 +17,7 @@ DATA_DIR="/var/lib/goserverpanel"
 UNIT="/etc/systemd/system/goserverpanel.service"
 
 PORT="8443"
+PORT_SET=0
 ALLOW_IPS=()
 WITH_NGINX=0; WITH_PHP=0; WITH_MYSQL=0; WITH_PG=0
 FROM_SOURCE=0
@@ -47,7 +48,7 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --port)          PORT="${2:?}"; shift 2 ;;
+    --port)          PORT="${2:?}"; PORT_SET=1; shift 2 ;;
     --allow-ip)      ALLOW_IPS+=("${2:?}"); shift 2 ;;
     --with-nginx)    WITH_NGINX=1; shift ;;
     --with-php)      WITH_PHP=1; shift ;;
@@ -201,6 +202,9 @@ install -d -m 0700 "$CONF_DIR" "$DATA_DIR"
 
 if [[ -f "$CONF_DIR/config.yaml" ]]; then
   info "Конфиг $CONF_DIR/config.yaml уже существует — оставляю без изменений"
+  if [[ $PORT_SET -eq 1 || ${#ALLOW_IPS[@]} -gt 0 ]]; then
+    warn "--port и --allow-ip НЕ применены: измените listen и allow_cidrs в $CONF_DIR/config.yaml и перезапустите службу."
+  fi
 else
   {
     echo "# GoServerPanel — сгенерировано install.sh"
@@ -274,7 +278,7 @@ else
   echo "   $BIN -config $CONF_DIR/config.yaml -reset-password admin"
 fi
 echo "${c_grn}============================================================${c_off}"
-if [[ ${#ALLOW_IPS[@]} -eq 0 ]]; then
+if grep -qE '^allow_cidrs:[[:space:]]*\[\]' "$CONF_DIR/config.yaml"; then
   warn "Доступ к панели не ограничен по IP. Рекомендуется задать allow_cidrs в $CONF_DIR/config.yaml и включить 2FA."
 fi
 if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then

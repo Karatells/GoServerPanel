@@ -19,6 +19,8 @@ import (
 	"goserverpanel/internal/execx"
 )
 
+const dumpTimeout = 12 * time.Hour
+
 const (
 	MySQL    = "mysql"
 	Postgres = "postgres"
@@ -114,13 +116,14 @@ func (m *Manager) sql(ctx context.Context, engine, q string) (string, error) {
 	return m.Run.QueryAs(ctx, "postgres", "psql", "-tAX", "-c", q)
 }
 
-// exec — изменяющий запрос (учитывает dry-run).
+// exec — изменяющий запрос (учитывает dry-run). SQL передаётся через stdin,
+// чтобы пароли не попадали в журнал и список процессов.
 func (m *Manager) exec(ctx context.Context, engine, q string) error {
 	var err error
 	if engine == MySQL {
-		_, err = m.Run.Do(ctx, execx.Opts{}, "mysql", "-N", "-B", "-e", q)
+		_, err = m.Run.Do(ctx, execx.Opts{Stdin: strings.NewReader(q + ";\n")}, "mysql", "-N", "-B")
 	} else {
-		_, err = m.Run.Do(ctx, execx.Opts{User: "postgres"}, "psql", "-v", "ON_ERROR_STOP=1", "-tAX", "-c", q)
+		_, err = m.Run.Do(ctx, execx.Opts{User: "postgres", Stdin: strings.NewReader(q + ";\n")}, "psql", "-v", "ON_ERROR_STOP=1", "-tAX")
 	}
 	return err
 }
@@ -295,9 +298,10 @@ func (m *Manager) Backup(ctx context.Context, w io.Writer, engine, db string) (s
 	if engine == MySQL {
 		cmd, args = "mysqldump", []string{"--single-transaction", "--routines", "--events", db}
 	} else {
-		cmd, args, o.User = "pg_dump", []string{db}, "postgres"
+		cmd, args, o.User = "pg_dump", []string{"--clean", "--if-exists", db}, "postgres"
 	}
 	o.Stdout = gz
+	o.Timeout = dumpTimeout
 	fmt.Fprintf(w, "→ %s %s\n", cmd, strings.Join(args, " "))
 	_, err = m.Run.Do(ctx, o, cmd, args...)
 	if cerr := gz.Close(); err == nil {
@@ -335,12 +339,12 @@ func (m *Manager) Restore(ctx context.Context, w io.Writer, engine, db, file str
 		return err
 	}
 	defer gz.Close()
-	o := execx.Opts{Stdin: gz, Stdout: w}
+	o := execx.Opts{Stdin: gz, Stdout: w, Timeout: dumpTimeout}
 	if engine == MySQL {
 		_, err = m.Run.Do(ctx, o, "mysql", db)
 	} else {
 		o.User = "postgres"
-		_, err = m.Run.Do(ctx, o, "psql", "-v", "ON_ERROR_STOP=1", "-d", db)
+		_, err = m.Run.Do(ctx, o, "psql", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", db)
 	}
 	return err
 }

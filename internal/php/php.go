@@ -253,6 +253,9 @@ func (m *Manager) WriteIni(ctx context.Context, ver string, vals map[string]stri
 		fmt.Fprintf(&b, "%s = %s\n", k, vals[k])
 	}
 	p := m.iniPath(ver)
+	if st, err := os.Stat(filepath.Join(m.Cfg.PHPEtcDir, ver, "fpm")); err != nil || !st.IsDir() {
+		return fmt.Errorf("PHP %s не установлен", ver)
+	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}

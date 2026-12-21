@@ -155,7 +155,7 @@ func gateBlock(gate string) string {
 }
 
 func upstreamName(domain string, i int) string {
-	return fmt.Sprintf("gsp_%s_%d", strings.NewReplacer(".", "_", "-", "_").Replace(domain), i)
+	return fmt.Sprintf("gsp_%s_%d", domain, i)
 }
 
 // Render генерирует конфигурацию сайта.
@@ -208,7 +208,7 @@ func Render(s store.Site, tls *TLS, phpSock, logDir, gate string) string {
 				u, _ := url.Parse(p.Upstreams[0])
 				target = u.Scheme + "://" + upstreamName(s.Domain, i)
 			}
-			fmt.Fprintf(&l, "\n    location %s {\n        proxy_pass %s;\n        proxy_http_version 1.1;\n", p.Path, target)
+			fmt.Fprintf(&l, "\n    location ^~ %s {\n        proxy_pass %s;\n        proxy_http_version 1.1;\n", p.Path, target)
 			l.WriteString("        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n")
 			l.WriteString("        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n")
 			if p.WebSocket {
@@ -322,10 +322,21 @@ func (m *Manager) Apply(ctx context.Context, s store.Site, tls *TLS, phpSock str
 }
 
 func (m *Manager) Remove(ctx context.Context, domain string) error {
+	cp := m.confPath(domain)
+	old, oldErr := os.ReadFile(cp)
+	_, linkErr := os.Lstat(m.linkPath(domain))
 	_ = os.Remove(m.linkPath(domain))
-	_ = os.Remove(m.confPath(domain))
-	if _, err := m.Test(ctx); err != nil {
-		return err
+	_ = os.Remove(cp)
+	if !m.Run.DryRun && !m.Installed() {
+		return nil // проверять и перезагружать нечего
+	}
+	if out, err := m.Test(ctx); err != nil {
+		// мешает чужой конфиг: возвращаем всё как было, чтобы панель и диск не расходились
+		if oldErr == nil {
+			_ = os.WriteFile(cp, old, 0o644)
+			_ = m.setLink(domain, linkErr == nil)
+		}
+		return fmt.Errorf("nginx -t: %s", out)
 	}
 	return m.Reload(ctx)
 }

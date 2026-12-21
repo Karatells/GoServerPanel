@@ -2,11 +2,13 @@
 package jobs
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"goserverpanel/internal/store"
 )
@@ -20,6 +22,7 @@ type Job struct {
 	status   string // running | done | failed
 	err      string
 	buf      []byte
+	partial  int // байты незаконченного UTF-8 символа в конце buf
 	subs     map[chan []byte]struct{}
 	started  time.Time
 	finished time.Time
@@ -39,11 +42,21 @@ type View struct {
 func (j *Job) Write(p []byte) (int, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	// подписчикам уходят только целые символы: браузер рвёт WebSocket на невалидном UTF-8
+	pending := append(append([]byte(nil), j.buf[len(j.buf)-j.partial:]...), p...)
+	j.partial = incompleteTail(pending)
+	cp := bytes.ToValidUTF8(pending[:len(pending)-j.partial], []byte("\uFFFD"))
 	j.buf = append(j.buf, p...)
 	if len(j.buf) > maxBuf {
-		j.buf = j.buf[len(j.buf)-maxBuf/2:]
+		cut := len(j.buf) - maxBuf/2
+		for cut < len(j.buf) && !utf8.RuneStart(j.buf[cut]) {
+			cut++
+		}
+		j.buf = j.buf[cut:]
 	}
-	cp := append([]byte(nil), p...)
+	if len(cp) == 0 {
+		return len(p), nil
+	}
 	for ch := range j.subs {
 		select {
 		case ch <- cp:
@@ -53,10 +66,28 @@ func (j *Job) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// incompleteTail — сколько байт в конце образуют начало ещё не дописанного символа.
+func incompleteTail(b []byte) int {
+	for n := 1; n < utf8.UTFMax && n <= len(b); n++ {
+		if t := b[len(b)-n:]; utf8.RuneStart(t[0]) {
+			if utf8.FullRune(t) {
+				return 0
+			}
+			return n
+		}
+	}
+	return 0
+}
+
+// text — накопленный вывод без незаконченного символа (вызывать под j.mu).
+func (j *Job) text() []byte {
+	return bytes.ToValidUTF8(j.buf[:len(j.buf)-j.partial], []byte("\uFFFD"))
+}
+
 func (j *Job) View() View {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	return View{ID: j.ID, Name: j.Name, Status: j.status, Error: j.err, Output: string(j.buf), Started: j.started, Finished: j.finished}
+	return View{ID: j.ID, Name: j.Name, Status: j.status, Error: j.err, Output: string(j.text()), Started: j.started, Finished: j.finished}
 }
 
 // Subscribe возвращает накопленный вывод и канал новых фрагментов.
@@ -68,7 +99,7 @@ func (j *Job) Subscribe() (initial []byte, ch chan []byte, cancel func(), done <
 		j.subs = map[chan []byte]struct{}{}
 	}
 	j.subs[ch] = struct{}{}
-	initial = append([]byte(nil), j.buf...)
+	initial = append([]byte(nil), j.text()...)
 	return initial, ch, func() {
 		j.mu.Lock()
 		delete(j.subs, ch)
@@ -94,7 +125,10 @@ func (m *Manager) Start(name string, fn func(ctx context.Context, w io.Writer) e
 	j := &Job{ID: store.NewID(), Name: name, status: "running", started: time.Now(), done: make(chan struct{})}
 	m.mu.Lock()
 	for id, o := range m.jobs { // чистка старых завершённых
-		if o.status != "running" && time.Since(o.finished) > time.Hour {
+		o.mu.Lock()
+		old := o.status != "running" && time.Since(o.finished) > time.Hour
+		o.mu.Unlock()
+		if old {
 			delete(m.jobs, id)
 		}
 	}

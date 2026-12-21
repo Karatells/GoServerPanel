@@ -4,11 +4,13 @@ package execx
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -40,6 +42,9 @@ func (r *Runner) logf(f string, a ...any) {
 func (r *Runner) run(ctx context.Context, o Opts, name string, args []string) (string, error) {
 	if o.Timeout == 0 {
 		o.Timeout = 15 * time.Minute
+		if name == "apt-get" || name == "apt" {
+			o.Timeout = 2 * time.Hour // включая ожидание блокировки
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
 	defer cancel()
@@ -59,6 +64,9 @@ func (r *Runner) run(ctx context.Context, o Opts, name string, args []string) (s
 	c.Env = append(c.Env, o.Env...)
 	c.Dir = o.Dir
 	c.Stdin = o.Stdin
+	// по таймауту сначала SIGTERM, чтобы dpkg и СУБД успели завершиться чисто
+	c.Cancel = func() error { return c.Process.Signal(syscall.SIGTERM) }
+	c.WaitDelay = time.Minute
 	var buf bytes.Buffer
 	if o.Stdout != nil {
 		c.Stdout = o.Stdout
@@ -68,6 +76,10 @@ func (r *Runner) run(ctx context.Context, o Opts, name string, args []string) (s
 		c.Stderr = &buf
 	}
 	err := c.Run()
+	// команда успешна, но запущенный ею демон держит вывод открытым
+	if errors.Is(err, exec.ErrWaitDelay) && c.ProcessState.Success() {
+		err = nil
+	}
 	out := strings.TrimRight(buf.String(), "\n")
 	if err != nil {
 		return out, fmt.Errorf("%s: %w: %s", name, err, tail(out, 2000))

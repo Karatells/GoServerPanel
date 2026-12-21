@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -87,6 +88,8 @@ type Data struct {
 	Sites     []Site     `json:"sites"`
 	Certs     []CertMeta `json:"certs"`
 	Audit     []Audit    `json:"audit"`
+	// Revoked — отозванные токены (jti → exp): выход действует и после перезапуска.
+	Revoked map[string]int64 `json:"revoked,omitempty"`
 }
 
 // userDisk хранит поля, скрытые в JSON API.
@@ -103,12 +106,15 @@ type diskData struct {
 	Sites     []Site     `json:"sites"`
 	Certs     []CertMeta `json:"certs"`
 	Audit     []Audit    `json:"audit"`
+
+	Revoked map[string]int64 `json:"revoked,omitempty"`
 }
 
 type Store struct {
 	mu   sync.RWMutex
 	path string
 	d    Data
+	seen os.FileInfo // файл, соответствующий данным в памяти
 }
 
 func NewID() string {
@@ -122,20 +128,12 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{path: path}
-	raw, err := os.ReadFile(path)
-	switch {
-	case err == nil:
-		var dd diskData
-		if err := json.Unmarshal(raw, &dd); err != nil {
-			return nil, err
-		}
-		s.d = Data{JWTSecret: dd.JWTSecret, SiteUsers: dd.SiteUsers, Sites: dd.Sites, Certs: dd.Certs, Audit: dd.Audit}
-		for _, u := range dd.Users {
-			u.User.PassHash, u.User.TOTPSecret = u.PassHash, u.TOTPSecret
-			s.d.Users = append(s.d.Users, u.User)
-		}
-	case os.IsNotExist(err):
-	default:
+	unlock, err := s.lockFile()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := s.reload(); err != nil {
 		return nil, err
 	}
 	if s.d.JWTSecret == "" {
@@ -149,9 +147,60 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
+// lockFile блокирует хранилище между процессами (служба и `-reset-password`).
+func (s *Store) lockFile() (func(), error) {
+	f, err := os.OpenFile(s.path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() { f.Close() }, nil
+}
+
+// changed сообщает, что файл на диске изменён не этим экземпляром.
+func (s *Store) changed() bool {
+	st, err := os.Stat(s.path)
+	if err != nil {
+		return false
+	}
+	return s.seen == nil || !os.SameFile(st, s.seen) || !st.ModTime().Equal(s.seen.ModTime()) || st.Size() != s.seen.Size()
+}
+
+// reload читает файл в память; отсутствующий файл — не ошибка.
+func (s *Store) reload() error {
+	st, err := os.Stat(s.path)
+	if os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(s.path)
+	if err != nil {
+		return err
+	}
+	var dd diskData
+	if err := json.Unmarshal(raw, &dd); err != nil {
+		return err
+	}
+	s.d, s.seen = fromDisk(dd), st
+	return nil
+}
+
 // View даёт read-only доступ; функция не должна сохранять ссылки на данные.
 func (s *Store) View(fn func(d *Data)) {
 	s.mu.RLock()
+	if s.changed() {
+		s.mu.RUnlock()
+		s.mu.Lock()
+		if s.changed() {
+			_ = s.reload() // повреждённый файл: продолжаем с данными из памяти
+		}
+		s.mu.Unlock()
+		s.mu.RLock()
+	}
 	defer s.mu.RUnlock()
 	fn(&s.d)
 }
@@ -160,6 +209,16 @@ func (s *Store) View(fn func(d *Data)) {
 func (s *Store) Update(fn func(d *Data) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	unlock, err := s.lockFile()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if s.changed() {
+		if err := s.reload(); err != nil {
+			return err
+		}
+	}
 	snapshot, _ := json.Marshal(toDisk(s.d))
 	if err := fn(&s.d); err != nil {
 		var dd diskData
@@ -173,8 +232,17 @@ func (s *Store) Update(fn func(d *Data) error) error {
 	return s.save()
 }
 
+// Clip обрезает пользовательскую строку перед записью в журнал.
+func Clip(v string, n int) string {
+	r := []rune(v)
+	if len(r) <= n {
+		return v
+	}
+	return string(r[:n]) + "…"
+}
+
 func toDisk(d Data) diskData {
-	dd := diskData{JWTSecret: d.JWTSecret, SiteUsers: d.SiteUsers, Sites: d.Sites, Certs: d.Certs, Audit: d.Audit}
+	dd := diskData{JWTSecret: d.JWTSecret, SiteUsers: d.SiteUsers, Sites: d.Sites, Certs: d.Certs, Audit: d.Audit, Revoked: d.Revoked}
 	for _, u := range d.Users {
 		dd.Users = append(dd.Users, userDisk{User: u, PassHash: u.PassHash, TOTPSecret: u.TOTPSecret})
 	}
@@ -182,7 +250,7 @@ func toDisk(d Data) diskData {
 }
 
 func fromDisk(dd diskData) Data {
-	d := Data{JWTSecret: dd.JWTSecret, SiteUsers: dd.SiteUsers, Sites: dd.Sites, Certs: dd.Certs, Audit: dd.Audit}
+	d := Data{JWTSecret: dd.JWTSecret, SiteUsers: dd.SiteUsers, Sites: dd.Sites, Certs: dd.Certs, Audit: dd.Audit, Revoked: dd.Revoked}
 	for _, u := range dd.Users {
 		u.User.PassHash, u.User.TOTPSecret = u.PassHash, u.TOTPSecret
 		d.Users = append(d.Users, u.User)
@@ -199,5 +267,9 @@ func (s *Store) save() error {
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	if err := os.Rename(tmp, s.path); err != nil {
+		return err
+	}
+	s.seen, _ = os.Stat(s.path)
+	return nil
 }

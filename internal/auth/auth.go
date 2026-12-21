@@ -76,6 +76,7 @@ type Claims struct {
 	Role string `json:"role"`
 	Exp  int64  `json:"exp"`
 	JTI  string `json:"jti"`
+	PF   string `json:"pf,omitempty"` // отпечаток пароля: смена пароля завершает сессии
 }
 
 var b64 = base64.RawURLEncoding

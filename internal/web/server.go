@@ -49,7 +49,6 @@ type App struct {
 
 	mu        sync.Mutex
 	attempts  map[string]*attempt
-	revoked   map[string]int64 // jti → exp
 	termToken map[string]termGrant
 }
 
@@ -77,7 +76,6 @@ func New(cfg *config.Config, st *store.Store, ui fs.FS) (*App, error) {
 		Files:     files.New(cfg.FilesRoots),
 		Upd:       update.New(cfg.UpdateRepo, cfg.UpdateCheck),
 		attempts:  map[string]*attempt{},
-		revoked:   map[string]int64{},
 		termToken: map[string]termGrant{},
 	}
 	for _, c := range cfg.AllowCIDRs {
@@ -139,7 +137,7 @@ func (a *App) audit(r *http.Request, action, detail string) {
 		user = u.Username
 	}
 	_ = a.Store.Update(func(d *store.Data) error {
-		d.Audit = append(d.Audit, store.Audit{Time: time.Now(), User: user, IP: clientIP(r), Action: action, Detail: detail})
+		d.Audit = append(d.Audit, store.Audit{Time: time.Now(), User: store.Clip(user, 64), IP: clientIP(r), Action: action, Detail: store.Clip(detail, 500)})
 		return nil
 	})
 }
@@ -221,9 +219,8 @@ func (a *App) authenticate(r *http.Request) (store.User, auth.Claims, bool, bool
 	if err != nil {
 		return store.User{}, cl, false, false
 	}
-	a.mu.Lock()
-	_, rev := a.revoked[cl.JTI]
-	a.mu.Unlock()
+	var rev bool
+	a.Store.View(func(d *store.Data) { _, rev = d.Revoked[cl.JTI] })
 	if rev {
 		return store.User{}, cl, false, false
 	}
@@ -236,6 +233,9 @@ func (a *App) authenticate(r *http.Request) (store.User, auth.Claims, bool, bool
 			}
 		}
 	})
+	if found && cl.PF != passFingerprint(u.PassHash) {
+		found = false
+	}
 	return u, cl, found, viaCookie
 }
 
@@ -261,26 +261,39 @@ func (a *App) guard(level int, h http.HandlerFunc) http.HandlerFunc {
 
 // ---------- throttle ----------
 
-func (a *App) locked(ip string) bool {
+// attemptAllowed учитывает попытку ДО проверки пароля, иначе параллельные запросы
+// обходят лимит. Успешный вход снимает счётчик (clearFails).
+func (a *App) attemptAllowed(ip string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	at := a.attempts[ip]
-	return at != nil && time.Now().Before(at.until)
-}
-
-func (a *App) recordFail(ip string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if len(a.attempts) > 10000 {
-		a.attempts = map[string]*attempt{}
+	if at != nil && time.Now().Before(at.until) {
+		return false
 	}
-	at := a.attempts[ip]
 	if at == nil {
+		if len(a.attempts) > 10000 {
+			a.attempts = map[string]*attempt{}
+		}
 		at = &attempt{}
 		a.attempts[ip] = at
 	}
 	if at.fails++; at.fails >= 5 {
 		at.until, at.fails = time.Now().Add(5*time.Minute), 0
+	}
+	return true
+}
+
+// refundAttempt возвращает попытку, которая не была неудачной (запрошен код 2FA).
+func (a *App) refundAttempt(ip string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	at := a.attempts[ip]
+	switch {
+	case at == nil:
+	case at.fails > 0:
+		at.fails--
+	default:
+		at.until, at.fails = time.Time{}, 4
 	}
 }
 

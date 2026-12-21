@@ -87,7 +87,7 @@ func realIP(r *http.Request) string {
 
 func (a *App) auditAs(user, ip, action, detail string) {
 	_ = a.Store.Update(func(d *store.Data) error {
-		d.Audit = append(d.Audit, store.Audit{Time: time.Now(), User: user, IP: ip, Action: action, Detail: detail})
+		d.Audit = append(d.Audit, store.Audit{Time: time.Now(), User: store.Clip(user, 64), IP: ip, Action: action, Detail: store.Clip(detail, 500)})
 		return nil
 	})
 }
@@ -206,7 +206,7 @@ func (a *App) handleGateLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	next := gateNext(r.PostForm.Get("next"))
 	key := "gate|" + ip
-	if a.locked(key) {
+	if !a.attemptAllowed(key) {
 		a.renderLogin(w, 429, site, next, "Слишком много попыток. Повторите через 5 минут.")
 		return
 	}
@@ -224,7 +224,6 @@ func (a *App) handleGateLogin(w http.ResponseWriter, r *http.Request) {
 		auth.DummyVerify()
 	}
 	if !found || !auth.VerifyPassword(pass, su.PassHash) {
-		a.recordFail(key)
 		a.auditAs(name, ip, "gate.fail", site.Domain)
 		a.renderLogin(w, 401, site, next, "Неверный логин или пароль.")
 		return

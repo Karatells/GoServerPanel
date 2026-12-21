@@ -1,7 +1,8 @@
 .PHONY: build test release install
 
-VERSION ?= $(shell git describe --tags --always 2>/dev/null | sed 's/^v//')
-LDFLAGS = -s -w -X goserverpanel/internal/update.Current=$(VERSION)
+# после тега: 0.2.1+3.gabc (метаданные сборки не делают версию «старее» релиза)
+VERSION ?= $(shell git describe --tags 2>/dev/null | sed 's/^v//; s/-\([0-9]*\)-g/+\1.g/')
+LDFLAGS = -s -w $(if $(VERSION),-X goserverpanel/internal/update.Current=$(VERSION))
 
 build:
 	CGO_ENABLED=0 go build -ldflags="$(LDFLAGS)" -o goserverpanel ./cmd/panel
