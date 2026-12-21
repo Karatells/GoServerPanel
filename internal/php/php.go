@@ -52,8 +52,8 @@ type Manager struct {
 	Cfg *config.Config
 	Run *execx.Runner
 	// настраиваются в тестах; пустой SbinDir — не проверять наличие бинарника php-fpm
-	ShareDir string
-	SbinDir  string
+	InfoDir string // списки файлов пакетов dpkg
+	SbinDir string
 }
 
 // служебные пакеты, не являющиеся модулями FPM
@@ -61,19 +61,35 @@ var notModules = map[string]bool{"fpm": true, "cli": true, "common": true, "dev"
 
 var common = []string{"curl", "gd", "imagick", "redis", "opcache", "mbstring", "xml", "zip", "mysql", "pgsql", "intl", "bcmath", "sqlite3", "soap", "memcached", "xdebug"}
 
-func (m *Manager) shareDir() string {
-	if m.ShareDir != "" {
-		return m.ShareDir
+func (m *Manager) infoDir() string {
+	if m.InfoDir != "" {
+		return m.InfoDir
 	}
-	return "/usr/share"
+	return "/var/lib/dpkg/info"
 }
 
-// extensions — расширения пакета по его ini-файлам в /usr/share/php<ver>-<name>/.
+// extensions — расширения пакета по списку его файлов. Основные пакеты кладут ini в
+// /usr/share/php<ver>-<name>/, пакеты PECL (apcu, redis, imagick…) — сразу в mods-available.
 func (m *Manager) extensions(ver, name string) []string {
-	files, _ := filepath.Glob(filepath.Join(m.shareDir(), "php"+ver+"-"+name, "*", "*.ini"))
+	pkg := "php" + ver + "-" + name
+	set := map[string]bool{}
+	for _, list := range []string{pkg + ".list", pkg + ":*.list"} {
+		files, _ := filepath.Glob(filepath.Join(m.infoDir(), list))
+		for _, f := range files {
+			b, err := os.ReadFile(f)
+			if err != nil {
+				continue
+			}
+			for _, l := range strings.Split(string(b), "\n") {
+				if strings.HasSuffix(l, ".ini") && (strings.HasPrefix(l, "/usr/share/"+pkg+"/") || strings.HasPrefix(l, "/etc/php/"+ver+"/mods-available/")) {
+					set[strings.TrimSuffix(filepath.Base(l), ".ini")] = true
+				}
+			}
+		}
+	}
 	out := []string{}
-	for _, f := range files {
-		out = append(out, strings.TrimSuffix(filepath.Base(f), ".ini"))
+	for e := range set {
+		out = append(out, e)
 	}
 	sort.Strings(out)
 	return out
@@ -309,6 +325,15 @@ func (m *Manager) ModuleAction(ctx context.Context, w io.Writer, ver, name, acti
 		if _, err := m.Run.Do(ctx, o, "apt-get", "update"); err != nil {
 			return err
 		}
+		if !m.Run.DryRun {
+			removed, err := m.wouldRemove(ctx, "install", pkg)
+			if err != nil {
+				return err
+			}
+			if len(removed) > 0 {
+				return fmt.Errorf("%s конфликтует с установленными пакетами: %s — сначала удалите их", pkg, strings.Join(removed, ", "))
+			}
+		}
 		if _, err := m.Run.Do(ctx, o, "apt-get", "install", "-y", pkg); err != nil {
 			return err
 		}
@@ -320,17 +345,18 @@ func (m *Manager) ModuleAction(ctx context.Context, w io.Writer, ver, name, acti
 		}
 	case "remove":
 		if !m.Run.DryRun {
-			sim, err := m.Run.Query(ctx, "apt-get", "-s", "remove", pkg)
+			removed, err := m.wouldRemove(ctx, "remove", pkg)
 			if err != nil {
 				return err
 			}
-			for _, l := range strings.Split(sim, "\n") {
-				if f := strings.Fields(l); len(f) > 1 && f[0] == "Remv" {
-					switch f[1] {
-					case "php" + ver + "-fpm", "php" + ver + "-cli", "php" + ver + "-common":
-						return fmt.Errorf("удаление %s удалит и %s — модуль обязателен для PHP, его можно только выключить", pkg, f[1])
-					}
+			for _, p := range removed {
+				switch p {
+				case "php" + ver + "-fpm", "php" + ver + "-cli", "php" + ver + "-common":
+					return fmt.Errorf("удаление %s удалит и %s — модуль обязателен для PHP, его можно только выключить", pkg, p)
 				}
+			}
+			if len(removed) > 1 {
+				fmt.Fprintf(w, "Вместе с модулем будут удалены зависящие от него пакеты: %s\n", strings.Join(removed, ", "))
 			}
 		}
 		if _, err := m.Run.Do(ctx, o, "apt-get", "remove", "-y", pkg); err != nil {
@@ -354,6 +380,21 @@ func (m *Manager) ModuleAction(ctx context.Context, w io.Writer, ver, name, acti
 		return nil
 	}
 	return m.verify(ctx, w, ver, name, action != "disable")
+}
+
+// wouldRemove — какие пакеты удалит apt, если выполнить действие (пробный прогон).
+func (m *Manager) wouldRemove(ctx context.Context, action, pkg string) ([]string, error) {
+	sim, err := m.Run.Query(ctx, "apt-get", "-s", action, pkg)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, l := range strings.Split(sim, "\n") {
+		if f := strings.Fields(l); len(f) > 1 && f[0] == "Remv" {
+			out = append(out, f[1])
+		}
+	}
+	return out, nil
 }
 
 func (m *Manager) verify(ctx context.Context, w io.Writer, ver, name string, want bool) error {
