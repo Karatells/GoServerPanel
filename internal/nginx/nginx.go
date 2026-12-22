@@ -37,7 +37,10 @@ type Manager struct {
 	PidFile    string        // по умолчанию /run/nginx.pid
 	ReloadWait time.Duration // сколько ждать новых рабочих процессов
 
-	mu sync.Mutex // очередь изменений конфигурации
+	HistoryDir string // каталог истории версий; пусто — не вести
+
+	mu    sync.Mutex  // очередь изменений конфигурации
+	timer *time.Timer // автооткат неподтверждённого изменения
 }
 
 var optsNone = execx.Opts{}

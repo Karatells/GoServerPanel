@@ -86,6 +86,7 @@ func main() {
 	defer stop()
 	app.Mon.Start(ctx)
 	app.FixSitePerms() // чинит права каталогов сайтов, созданных старыми версиями
+	app.Nginx.Resume() // неподтверждённое изменение nginx должно откатиться и после перезапуска
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,

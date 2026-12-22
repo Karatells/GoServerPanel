@@ -214,6 +214,17 @@ func (m *Manager) testCandidate(ctx context.Context, changes []change) (out stri
 
 // commit применяет изменения. Вызывающий держит m.mu.
 func (m *Manager) commit(ctx context.Context, changes []change, checkOnly bool) (string, error) {
+	nt := noteFrom(ctx)
+	previous := 0
+	if !checkOnly {
+		if p := m.PendingChange(); p != nil {
+			return "", fmt.Errorf("сначала подтвердите или отмените предыдущее изменение («%s»)", p.What)
+		}
+		var err error
+		if previous, err = m.record("—", "изменения в обход панели"); err != nil {
+			return "", fmt.Errorf("история конфигурации: %w", err)
+		}
+	}
 	out, staged, err := m.testCandidate(ctx, changes)
 	if err != nil {
 		return out, err
@@ -243,6 +254,9 @@ func (m *Manager) commit(ctx context.Context, changes []change, checkOnly bool) 
 		if checkOnly {
 			rollback()
 		}
+		if !checkOnly {
+			_, _ = m.record(nt.who, nt.what)
+		}
 		return out, nil // проверять и перезагружать нечего
 	}
 	live, terr := m.Test(ctx)
@@ -260,6 +274,15 @@ func (m *Manager) commit(ctx context.Context, changes []change, checkOnly bool) 
 			return live, fmt.Errorf("%w; откат файлов выполнен, но перезагрузить nginx не удалось: %v", err, rerr)
 		}
 		return live, fmt.Errorf("%w — изменения отменены", err)
+	}
+	current, err := m.record(nt.who, nt.what)
+	if err != nil {
+		return live, fmt.Errorf("изменения применены, но не записаны в историю: %w", err)
+	}
+	if nt.confirm && previous > 0 && current != previous && risky(before, changes) {
+		if err := m.startPending(Pending{Previous: previous, Current: current, Deadline: time.Now().Add(ConfirmFor), What: nt.what}); err != nil {
+			return live, err
+		}
 	}
 	return live, nil
 }

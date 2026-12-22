@@ -179,7 +179,18 @@ func TestSiteLifecycle(t *testing.T) {
 	if b, _ := os.ReadFile(conf); string(b) != "server { listen 80; }" {
 		t.Errorf("raw config not applied: %s", b)
 	}
+	// смена listen/default_server ждёт подтверждения и до него другие изменения запрещены
+	if code, _, _ := e.call("PUT", "/api/sites/"+id+"/config", map[string]string{"config": ""}, c, nil); code != 400 {
+		t.Errorf("изменение во время ожидания подтверждения: %d", code)
+	}
+	if code, _, _ := e.call("DELETE", "/api/sites/"+id, nil, c, nil); code != 400 {
+		t.Errorf("удаление во время ожидания: %d", code)
+	}
+	if code, _, _ := e.call("POST", "/api/nginx/pending/confirm", nil, c, nil); code != 200 {
+		t.Errorf("confirm: %d", code)
+	}
 	e.call("PUT", "/api/sites/"+id+"/config", map[string]string{"config": ""}, c, nil)
+	e.call("POST", "/api/nginx/pending/confirm", nil, c, nil)
 	if b, _ := os.ReadFile(conf); !strings.Contains(string(b), "Managed by GoServerPanel") {
 		t.Error("generated config not restored")
 	}

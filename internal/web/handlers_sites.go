@@ -211,7 +211,7 @@ func (a *App) handleSiteUpdate(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err.Error())
 		return
 	}
-	if _, err := a.applySite(r.Context(), s); err != nil {
+	if _, err := a.applySite(a.nginxNote(r, "сайт "+s.Domain, false), s); err != nil {
 		fail(w, 400, err.Error())
 		return
 	}
@@ -236,8 +236,8 @@ func (a *App) handleSiteDelete(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "сайт не найден")
 		return
 	}
-	if err := a.Nginx.Remove(r.Context(), s.Domain); err != nil {
-		fail(w, 500, err.Error())
+	if err := a.Nginx.Remove(a.nginxNote(r, "удалён сайт "+s.Domain, false), s.Domain); err != nil {
+		fail(w, 400, err.Error())
 		return
 	}
 	_ = a.Store.Update(func(d *store.Data) error {
@@ -342,7 +342,7 @@ func (a *App) handleSiteConfigPut(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true})
 		return
 	}
-	if _, err := a.applySite(r.Context(), s); err != nil {
+	if _, err := a.applySite(a.nginxNote(r, "конфиг "+s.Domain, true), s); err != nil {
 		fail(w, 400, err.Error())
 		return
 	}

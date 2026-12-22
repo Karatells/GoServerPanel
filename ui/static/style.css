@@ -253,3 +253,9 @@ td.cpu { white-space: nowrap; }
   .pactions { position: static; }
   .pactions button { min-height: 40px; }
 }
+
+pre.diff { max-height: 45vh; white-space: pre; word-break: normal; }
+pre.diff .add { background: color-mix(in srgb, var(--ok) 28%, transparent); }
+pre.diff .del { background: color-mix(in srgb, var(--err) 30%, transparent); }
+pre.diff .skip { opacity: .5; }
+.overlay.pending { z-index: 15; }

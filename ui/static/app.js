@@ -100,7 +100,7 @@ function confEditor(text, { tall, onSave, onCheck, extra }) {
   const show = (ok, msg) => res.replaceChildren(ok == null ? '' : h('pre', { class: 'log ' + (ok ? 'okbox' : 'errbox') }, msg));
   const run = async fn => { show(null); try { await fn(ta.value); } catch (e) { show(false, e.message); } };
   const check = onCheck ? () => run(async v => { await onCheck(v); show(true, 'nginx -t: конфигурация корректна'); }) : null;
-  const save = () => run(async v => { await onSave(v); orig = v; mark(); show(true, 'Сохранено, nginx -t пройден, nginx перезагружен'); });
+  const save = () => run(async v => { await onSave(v); orig = v; mark(); show(true, 'Сохранено, nginx -t пройден, nginx перезагружен'); checkPending(); });
   ta.addEventListener('input', mark);
   ta.addEventListener('keydown', e => {
     if (e.key === 'Tab' && !e.ctrlKey && !e.altKey) {
@@ -146,6 +146,29 @@ function jobModal(jobId, title, onDone) {
   ws.onclose = startPoll; ws.onerror = startPoll;
   const origRemove = m.el.remove.bind(m.el);
   m.el.remove = () => { closed = true; try { ws.close(); } catch (e) { /* */ } origRemove(); done(); };
+}
+
+// Рискованное изменение nginx (порты, TLS, доступ) откатывается, если его не подтвердить.
+let pendingShown = false;
+async function checkPending() {
+  if (pendingShown || !ME || ME.user.role !== 'admin') return;
+  let r;
+  try { r = await api('GET', '/nginx/pending'); } catch (e) { return; }
+  if (!r.pending || pendingShown) return;
+  pendingShown = true;
+  let left = r.seconds;
+  const num = h('b', {}, String(left));
+  const close = () => { clearInterval(t); pendingShown = false; ov.remove(); };
+  const answer = (path, msg) => guard(async () => { await api('POST', '/nginx/pending/' + path); close(); toast(msg); if (path === 'revert') renderShell(); });
+  const ov = h('div', { class: 'overlay pending' }, h('div', { class: 'modal', role: 'alertdialog' }, h('h2', {}, 'Оставить изменения nginx?'),
+    h('p', {}, 'Изменение «' + r.pending.what + '» затрагивает порты, TLS или доступ. Проверьте, что сайты открываются.'),
+    h('p', { class: 'muted' }, 'Без подтверждения оно отменится через ', num, ' с.'),
+    h('div', { class: 'foot' }, h('button', { onclick: answer('revert', 'Изменение отменено') }, 'Отменить сейчас'), h('button', { class: 'primary', onclick: answer('confirm', 'Изменение оставлено') }, 'Оставить'))));
+  const t = setInterval(() => {
+    num.textContent = String(Math.max(0, --left));
+    if (left <= -2) { close(); toast('Время вышло: изменение отменено', true); renderShell(); }
+  }, 1000);
+  document.body.append(ov);
 }
 
 // ---------- каркас и навигация ----------
@@ -232,7 +255,7 @@ function renderShell() {
   document.title = tab[1] + ' — GoServerPanel';
   Promise.resolve(tab[2](main, sub)).catch(e => { main.replaceChildren(h('div', { class: 'err-box' }, e.message)); });
 }
-window.addEventListener('hashchange', () => { if (ME) { document.querySelectorAll('.overlay').forEach(e => e.remove()); renderShell(); } });
+window.addEventListener('hashchange', () => { if (ME) { document.querySelectorAll('.overlay:not(.pending)').forEach(e => e.remove()); renderShell(); } });
 
 // Быстрый переход: страницы, сайты и частые действия
 async function openPalette() {
@@ -309,6 +332,7 @@ function renderLogin(needTotp) {
 async function boot() {
   try { ME = await api('GET', '/me'); } catch (e) { return renderLogin(); }
   renderShell();
+  checkPending();
 }
 
 // ---------- Обновления панели ----------
@@ -526,7 +550,7 @@ async function siteConfig(s, done) {
   const put = (config, check) => api('PUT', `/sites/${s.id}/config` + (check ? '?check=1' : ''), { config });
   const ed = confEditor(c.config, { tall: true, onCheck: v => put(v, true), onSave: async v => { await put(v, false); if (done) done(); },
     extra: [h('button', { title: 'Показать конфиг, который панель сгенерирует по настройкам сайта', onclick: () => ed.set(c.generated) }, 'Подставить сгенерированный'),
-      c.raw ? h('button', { class: 'danger', onclick: guard(async () => { await put('', false); toast('Возвращён генерируемый конфиг'); m.close(); if (done) done(); }) }, 'Сбросить ручные правки') : null] });
+      c.raw ? h('button', { class: 'danger', onclick: guard(async () => { await put('', false); toast('Возвращён генерируемый конфиг'); m.close(); if (done) done(); checkPending(); }) }, 'Сбросить ручные правки') : null] });
   const m = modal('nginx-конфиг: ' + s.domain, h('div', {},
     h('p', { class: 'muted small' }, c.raw ? 'Сейчас используется ВРУЧНУЮ изменённый конфиг: настройки из формы сайта на него не влияют.' : 'Показан сгенерированный конфиг. После сохранения он станет ручным и перестанет обновляться при изменении настроек сайта. Если нужно лишь добавить пару директив — проще «Свои директивы» в форме сайта (вкладка «Nginx»).'),
     isAdmin() ? ed.el : h('pre', { class: 'log' }, c.config)), [{ label: 'Закрыть' }], true);
@@ -915,12 +939,12 @@ const NGX_FIELDS = [
 ];
 
 async function pageWebServer(main, sub) {
-  const tab = ['conf', 'files', 'sites'].includes(sub) ? sub : 'settings';
+  const tab = ['conf', 'files', 'sites', 'history'].includes(sub) ? sub : 'settings';
   const body = h('div');
   const nginxTest = guard(async () => { const r = await api('POST', '/nginx/test'); modal('nginx -t', h('pre', { class: 'log ' + (r.ok ? 'okbox' : 'errbox') }, r.output || (r.ok ? 'Конфигурация корректна' : '(пусто)'))); });
   const reload = guard(async () => { await api('POST', '/nginx/reload'); toast('nginx перезагружен'); });
   main.append(pageHead('Веб-сервер', 'Конфигурация nginx: общие настройки, файлы и отдельные домены', h('button', { onclick: nginxTest }, 'Проверить конфигурацию'), h('button', { class: 'primary', onclick: reload }, 'Перезагрузить nginx')),
-    h('div', { class: 'seg versions' }, [['settings', 'Основные настройки'], ['conf', 'nginx.conf'], ['files', 'conf.d и snippets'], ['sites', 'Домены']].map(([k, l]) =>
+    h('div', { class: 'seg versions' }, [['settings', 'Основные настройки'], ['conf', 'nginx.conf'], ['files', 'conf.d и snippets'], ['sites', 'Домены'], ['history', 'История']].map(([k, l]) =>
       h('button', { class: k === tab ? 'on' : '', 'data-key': k, onclick: () => goTo(k === 'settings' ? 'webserver' : 'webserver/' + k) }, l))), body);
   const n = await api('GET', '/nginx');
   if (!n.installed) { body.append(empty('server', 'nginx не установлен', 'Установите его на странице «Мои сайты».', h('a', { class: 'btn primary', href: '#sites' }, 'К сайтам'))); return; }
@@ -933,7 +957,7 @@ async function pageWebServer(main, sub) {
     }));
     const values = () => Object.fromEntries(NGX_FIELDS.map(([k]) => [k, inputs[k].value.trim()]));
     const res = h('div');
-    const send = check => guard(async () => { res.replaceChildren(); try { await api('PUT', '/nginx/settings', { values: values(), check }); res.replaceChildren(h('pre', { class: 'log okbox' }, check ? 'nginx -t: конфигурация корректна, файл не менялся' : 'Применено: nginx -t пройден, nginx перезагружен')); } catch (e) { res.replaceChildren(h('pre', { class: 'log errbox' }, e.message)); } });
+    const send = check => guard(async () => { res.replaceChildren(); try { await api('PUT', '/nginx/settings', { values: values(), check }); if (!check) checkPending(); res.replaceChildren(h('pre', { class: 'log okbox' }, check ? 'nginx -t: конфигурация корректна, файл не менялся' : 'Применено: nginx -t пройден, nginx перезагружен')); } catch (e) { res.replaceChildren(h('pre', { class: 'log errbox' }, e.message)); } });
     body.append(h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Пустое поле — директива удаляется из nginx.conf и действует значение по умолчанию. Прежняя версия nginx.conf сохраняется: на вкладке «nginx.conf» есть кнопка «Вернуть предыдущую».'), grid,
       h('div', { class: 'row' }, h('button', { onclick: send(true) }, 'Проверить'), h('button', { class: 'primary', onclick: send(false) }, 'Сохранить и применить')), res));
   } else if (tab === 'conf') {
@@ -971,6 +995,8 @@ async function pageWebServer(main, sub) {
         } }]);
     };
     body.append(card); await load();
+  } else if (tab === 'history') {
+    await historyTab(body);
   } else {
     const sites = await api('GET', '/sites');
     body.append(h('div', { class: 'card' }, h('h2', {}, 'Конфигурация доменов'), h('p', { class: 'muted small' }, 'Каждый домен — отдельный файл. «Свои директивы» добавляют строки к сгенерированному конфигу, «Полный конфиг» — правка файла целиком.'),
@@ -979,6 +1005,27 @@ async function pageWebServer(main, sub) {
         actionsCell(h('button', { class: 'sm', disabled: !!s.raw_config, title: s.raw_config ? 'У сайта ручной конфиг — правьте его целиком' : '', onclick: () => siteForm(s, () => renderShell(), 'nginx') }, 'Свои директивы'),
           h('button', { class: 'sm primary', onclick: guard(() => siteConfig(s, () => renderShell())) }, 'Полный конфиг')))), 'Сайтов пока нет')));
   }
+}
+
+async function historyTab(body) {
+  const card = h('div', { class: 'card' });
+  body.append(card);
+  const diffView = files => h('div', {}, files.length ? files.map(f => h('div', {}, h('h3', { class: 'mono' }, f.path),
+    h('pre', { class: 'log diff' }, (f.lines || []).map(l => h('div', { class: l.op === '+' ? 'add' : l.op === '-' ? 'del' : l.op === '@' ? 'skip' : '' }, (l.op === '@' ? '' : l.op + ' ') + l.text))))) : h('p', { class: 'muted' }, 'Различий нет'));
+  const show = (rev, current) => guard(async () => {
+    const d = await api('GET', `/nginx/history/${rev.id}/diff` + (current ? '?current=1' : ''));
+    modal(current ? `Что изменилось после версии ${rev.id}` : `Версия ${rev.id}: ${rev.what}`, diffView(d.files), [{ label: 'Закрыть' }], true);
+  });
+  const load = async () => {
+    const r = await api('GET', '/nginx/history');
+    card.replaceChildren(h('h2', {}, 'История конфигурации'), h('p', { class: 'muted small' }, 'Снимок всех файлов nginx после каждого изменения, хранятся последние 100. Правки по SSH появляются как «изменения в обход панели». Возврат к версии проходит те же проверки, что и любое изменение.'),
+      table(['№', 'Когда', 'Кто', 'Что', ['Файлы', 'hide-s'], ''], r.revisions.map((v, i) => h('tr', { 'data-rev': v.id }, h('td', {}, v.id), h('td', { class: 'small' }, fmtDate(v.time)), h('td', {}, v.who), h('td', {}, v.what),
+        h('td', { class: 'small muted mono hide-s wrap' }, (v.files || []).map(f => f.replace('/etc/nginx/', '')).join(', ')),
+        actionsCell(h('button', { class: 'sm', onclick: show(v, false) }, 'Изменения'),
+          i === 0 ? badge('текущая', 'ok') : [h('button', { class: 'sm', onclick: show(v, true) }, 'Сравнить'),
+            h('button', { class: 'sm', onclick: () => confirmBox(`Вернуть конфигурацию nginx к версии ${v.id}? Настройки сайтов в панели не меняются: при следующем сохранении сайта его файл будет создан заново.`, async () => { await api('POST', `/nginx/history/${v.id}/restore`); toast('Версия восстановлена'); load(); checkPending(); }, 'Вернуть') }, 'Вернуть')]))), 'История пуста'));
+  };
+  await load();
 }
 
 // ---------- Файлы ----------

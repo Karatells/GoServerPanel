@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -70,7 +71,7 @@ func New(cfg *config.Config, st *store.Store, ui fs.FS) (*App, error) {
 	run := &execx.Runner{DryRun: cfg.DryRun, Log: log.Printf}
 	a := &App{
 		Cfg: cfg, Store: st, Run: run, Jobs: jobs.New(), UI: ui,
-		Nginx:     &nginx.Manager{Cfg: cfg, Run: run},
+		Nginx:     &nginx.Manager{Cfg: cfg, Run: run, HistoryDir: filepath.Join(cfg.DataDir, "nginx", "history")},
 		PHP:       &php.Manager{Cfg: cfg, Run: run, SbinDir: sbinDir(cfg)},
 		DB:        &databases.Manager{Run: run, BackupDir: cfg.DataDir + "/backups"},
 		PKI:       pki.New(cfg.DataDir),
@@ -370,6 +371,13 @@ func (a *App) Handler() http.Handler {
 	r("DELETE /api/nginx/file", lvlAdmin, a.handleNginxFileDelete)
 	r("GET /api/nginx/settings", lvlAdmin, a.handleNginxSettingsGet)
 	r("PUT /api/nginx/settings", lvlAdmin, a.handleNginxSettingsPut)
+
+	r("GET /api/nginx/history", lvlAdmin, a.handleNginxHistory)
+	r("GET /api/nginx/history/{id}/diff", lvlAdmin, a.handleNginxDiff)
+	r("POST /api/nginx/history/{id}/restore", lvlAdmin, a.handleNginxRestore)
+	r("GET /api/nginx/pending", lvlAdmin, a.handleNginxPending)
+	r("POST /api/nginx/pending/confirm", lvlAdmin, a.handleNginxConfirm)
+	r("POST /api/nginx/pending/revert", lvlAdmin, a.handleNginxRevert)
 
 	r("GET /api/processes", lvlAdmin, a.handleProcesses)
 	r("POST /api/processes/signal", lvlAdmin, a.handleProcSignal)
