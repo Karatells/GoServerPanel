@@ -280,11 +280,27 @@ func (a *App) handleNginxSettingsPut(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Values map[string]string
 		Check  bool
+		Draft  bool
 	}
 	if !decode(w, r, &in) {
 		return
 	}
 	diff := []nginx.DiffLine{}
+	if in.Draft {
+		cur, err := a.Nginx.DraftContent("nginx.conf")
+		if err == nil {
+			cur, err = nginx.ApplySettings(cur, in.Values)
+		}
+		if err == nil {
+			err = a.Nginx.DraftPut(a.userFrom(r).Username, "nginx.conf", cur)
+		}
+		if err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+		return
+	}
 	out, err := a.Nginx.EditConf(a.nginxNote(r, "общие настройки", true), "nginx.conf", func(c string) (string, error) {
 		next, err := nginx.ApplySettings(c, in.Values)
 		if err == nil {

@@ -293,6 +293,17 @@ func renderGlobal(g store.NginxGlobal, cacheDir string) string {
 		p("    return %s;", g.CatchAll.Action)
 		p("}")
 	}
+	if g.Status {
+		p("server {")
+		p("    listen %s;", StatusAddr)
+		p("    access_log off;")
+		p("    location = /gsp_status {")
+		p("        stub_status;")
+		p("        allow 127.0.0.1;")
+		p("        deny all;")
+		p("    }")
+		p("}")
+	}
 	if b.Len() == 0 {
 		return ""
 	}

@@ -389,6 +389,7 @@ type NginxGlobal struct {
 	RealIP     RealIP      `json:"real_ip"`
 	CatchAll   CatchAll    `json:"catch_all"`
 	Streams    []Stream    `json:"streams"`
+	Status     bool        `json:"status"` // локальная страница stub_status для обзора
 }
 
 type Upstream struct {

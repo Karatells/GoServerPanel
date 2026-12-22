@@ -452,7 +452,11 @@ func (m *Manager) TailLog(domain, kind string, n int) (string, error) {
 	if n <= 0 || n > 5000 {
 		n = 200
 	}
-	f, err := os.Open(filepath.Join(m.Cfg.NginxLogDir, domain+"."+kind+".log"))
+	return tailFile(filepath.Join(m.Cfg.NginxLogDir, domain+"."+kind+".log"), n)
+}
+
+func tailFile(path string, n int) (string, error) {
+	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return "", nil

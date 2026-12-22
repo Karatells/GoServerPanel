@@ -284,3 +284,25 @@ textarea.code.tiny { min-height: 64px; height: 64px; }
 svg.graph { display: block; width: 100%; height: 90px; color: var(--accent); border: 1px solid var(--border); border-radius: 8px; }
 .pactions { position: sticky; top: auto; bottom: 10px; z-index: 4; box-shadow: 0 6px 24px rgba(0,0,0,.18); }
 @media (max-width: 820px) { .pactions { bottom: 66px; } }
+.ed { display: flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; height: 420px; resize: vertical; }
+.ed.tall { height: 60vh; }
+.ed .nums, .ed .hl, .ed textarea.code { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; line-height: 20px; tab-size: 4; white-space: pre; letter-spacing: 0; }
+.ed .nums { padding: 8px 6px; min-width: 3.2em; text-align: right; overflow: hidden; color: var(--muted); border-right: 1px solid var(--border); user-select: none; }
+.ed-body { position: relative; flex: 1; min-width: 0; }
+.ed .hl, .ed textarea.code { position: absolute; inset: 0; width: 100%; height: 100%; padding: 8px 10px; border: 0; border-radius: 0; box-sizing: border-box; min-height: 0; }
+.ed .hl { overflow: hidden; pointer-events: none; }
+.ed textarea.code { background: transparent; color: transparent; caret-color: var(--text); resize: none; overflow: auto; }
+.ed.plain textarea.code { color: var(--text); }
+.ed .hl i { font-style: normal; }
+.ed .hl .c { color: var(--muted); }
+.ed .hl .s { color: #2e9e5b; }
+.ed .hl .v { color: #b7791f; }
+.ed .hl .d { color: var(--accent); }
+.ed .hl mark { background: rgba(220, 60, 60, .25); color: inherit; }
+.ed-hint { min-height: 26px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
+.ed-keys { display: none; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+@media (max-width: 820px) { .ed-keys { display: flex; } .ed-keys button { min-width: 42px; min-height: 40px; } .ed .nums, .ed .hl, .ed textarea.code { font-size: 16px; line-height: 24px; } }
+.ed-search { margin-bottom: 6px; }
+.draft-bar { position: fixed; left: 50%; transform: translateX(-50%); bottom: 14px; z-index: 20; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: center; padding: 10px 14px; max-width: 96vw; box-shadow: 0 8px 30px rgba(0,0,0,.25); }
+@media (max-width: 820px) { .draft-bar { bottom: 70px; width: 94vw; } }
+pre.log.tall { max-height: 55vh; }

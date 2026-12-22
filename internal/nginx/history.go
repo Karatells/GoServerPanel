@@ -506,3 +506,39 @@ func (m *Manager) revert(ctx context.Context, why string) ([]byte, error) {
 	}
 	return p.Undo, nil
 }
+
+// Compare — различия между двумя версиями.
+func (m *Manager) Compare(from, to int) ([]FileDiff, error) {
+	a, err := m.load(from)
+	if err != nil {
+		return nil, err
+	}
+	b, err := m.load(to)
+	if err != nil {
+		return nil, err
+	}
+	out := []FileDiff{}
+	for _, p := range changed(a, b) {
+		x, okx := a[p]
+		y, oky := b[p]
+		out = append(out, FileDiff{Path: p, Lines: Diff(text(x, okx), text(y, oky))})
+	}
+	return out, nil
+}
+
+// RestoreFile возвращает один файл к его состоянию в версии id.
+func (m *Manager) RestoreFile(ctx context.Context, id int, path string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	all, err := m.restoreChanges(id)
+	if err != nil {
+		return err
+	}
+	for _, c := range all {
+		if c.path == path {
+			_, err = m.commit(ctx, []change{c}, false)
+			return err
+		}
+	}
+	return fmt.Errorf("файл уже совпадает с этой версией")
+}

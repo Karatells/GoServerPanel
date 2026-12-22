@@ -104,27 +104,114 @@ function table(head, rows, emptyText) {
     h('tbody', {}, rows.length ? rows : h('tr', {}, h('td', { colspan: head ? head.length : 4, class: 'muted' }, emptyText || 'Пусто')))));
 }
 // Редактор конфигурации: табуляция = 4 пробела, Ctrl+S — сохранить, результат nginx -t под полем.
-function confEditor(text, { tall, onSave, onCheck, extra }) {
-  const ta = h('textarea', { spellcheck: 'false', class: tall ? 'tall code' : 'code', wrap: 'off' }); ta.value = text;
+function confEditor(text, { tall, onSave, onCheck, extra, name }) {
+  const openInclude = guard(async path => {
+    const rel = path.replace(/^\/etc\/nginx\//, '');
+    const files = (await api('GET', '/nginx/files')).files.map(f => f.name);
+    const mask = new RegExp('^' + rel.replace(/[.+^$()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*') + '$');
+    const list = files.filter(f => mask.test(f));
+    if (!list.length) return toast('Этот файл в редакторе не открывается: посмотрите его в «Инструментах» → «Действующая конфигурация»', true);
+    const body = h('div');
+    const open = async f => { const c = await api('GET', '/nginx/file?name=' + encodeURIComponent(f)); body.replaceChildren(h('p', { class: 'mono small' }, f), h('pre', { class: 'log' }, c.content)); };
+    modal(path, h('div', {}, list.length > 1 ? h('div', { class: 'row' }, list.map(f => h('button', { class: 'sm', onclick: () => open(f) }, f))) : null, body), [{ label: 'Закрыть' }], true);
+    await open(list[0]);
+  });
+  const code = codeEditor(text, { tall, draftKey: name && 'gsp-edit:' + name, onInclude: openInclude });
   const res = h('div');
   const dirty = h('span', { class: 'muted small' });
-  let orig = text;
-  const mark = () => { dirty.textContent = ta.value === orig ? '' : '● есть несохранённые изменения'; };
+  const mark = () => { dirty.textContent = code.dirty() ? '● есть несохранённые изменения' : ''; };
+  code.onChange(mark);
   const show = (ok, msg) => res.replaceChildren(ok == null ? '' : h('pre', { class: 'log ' + (ok ? 'okbox' : 'errbox') }, msg));
-  const run = async fn => { show(null); try { await fn(ta.value); } catch (e) { show(false, e.message); } };
+  const run = async fn => {
+    show(null); code.markError(0);
+    try { await fn(code.get()); } catch (e) {
+      show(false, e.message);
+      // «in /etc/nginx/conf.d/a.conf:12» или номер строки из разбора панели
+      const m = (name && new RegExp(name.split('/').pop().replace(/[.]/g, '[.]') + ':(\\d+)').exec(e.message)) || /строка (\d+)/.exec(e.message);
+      if (m) code.markError(+m[1]);
+    }
+  };
   const check = onCheck ? () => run(async v => { await onCheck(v); show(true, 'nginx -t: конфигурация корректна'); }) : null;
-  const save = () => run(async v => { await onSave(v); orig = v; mark(); show(true, 'Сохранено, nginx -t пройден, nginx перезагружен'); checkPending(); });
-  ta.addEventListener('input', mark);
-  ta.addEventListener('keydown', e => {
-    if (e.key === 'Tab' && !e.ctrlKey && !e.altKey) {
-      e.preventDefault(); const s = ta.selectionStart; ta.setRangeText('    ', s, ta.selectionEnd, 'end');
-      mark();
-    } else if ((e.ctrlKey || e.metaKey) && e.code === 'KeyS') { e.preventDefault(); save(); }
-  });
+  const save = () => run(async v => { await onSave(v); code.markSaved(); mark(); show(true, 'Сохранено, nginx -t пройден, nginx перезагружен'); checkPending(); });
+  code.ta.addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && e.code === 'KeyS') { e.preventDefault(); save(); } });
   const bar = h('div', { class: 'row gap-t' },
     check ? h('button', { onclick: check }, 'Проверить') : null,
-    h('button', { class: 'primary', onclick: save }, 'Сохранить и применить'), extra, dirty);
-  return { el: h('div', {}, ta, bar, res), ta, set: v => { ta.value = v; mark(); }, get: () => ta.value, markSaved: () => { orig = ta.value; mark(); } };
+    h('button', { class: 'primary', onclick: save }, 'Сохранить и применить'),
+    name && isAdmin() ? h('button', { title: 'Отложить: несколько файлов применятся разом', onclick: () => run(async v => { await api('PUT', '/nginx/draft', { name, content: v }); code.markSaved(); mark(); toast('Добавлено в черновик'); draftBar(); }) }, 'В черновик') : null,
+    extra, dirty);
+  return { el: h('div', {}, code.el, bar, res), ta: code.ta, set: v => { code.set(v); mark(); }, get: code.get, markSaved: () => { code.markSaved(); mark(); } };
+}
+
+// Полоса внизу, пока есть черновик: несколько правок применяются одной транзакцией.
+async function draftBar() {
+  document.querySelector('.draft-bar')?.remove();
+  if (!isAdmin() || !location.hash.startsWith('#webserver')) return;
+  let d;
+  try { d = await api('GET', '/nginx/draft'); } catch (e) { return; }
+  if (!d.files.length || !location.hash.startsWith('#webserver')) return;
+  const res = () => h('div', {}, d.conflicts.length ? h('p', { class: 'warn' }, 'Изменены после начала правки: ' + d.conflicts.join(', ') + '. Эти файлы надо убрать из черновика и поправить заново.') : null,
+    d.diff.map((f, i) => h('div', {}, h('div', { class: 'row sp' }, h('h3', { class: 'mono' }, f.path), h('button', { class: 'sm danger', onclick: guard(async () => { await api('DELETE', '/nginx/draft?name=' + encodeURIComponent(d.files[i].name)); document.querySelector('.overlay:not(.pending)')?.remove(); draftBar(); }) }, 'Убрать')), diffLines(f.lines))));
+  const send = check_ => guard(async () => {
+    await api('POST', '/nginx/draft/apply' + (check_ ? '?check=1' : ''));
+    toast(check_ ? 'nginx -t: черновик корректен' : 'Черновик применён');
+    if (!check_) { await renderShell(); checkPending(); }
+  });
+  document.querySelector('.draft-bar')?.remove();
+  document.body.append(h('div', { class: 'draft-bar card' }, h('b', {}, 'Черновик: ' + d.files.length + ' ф.'),
+    h('button', { class: 'sm', onclick: () => modal('Черновик', res(), [{ label: 'Закрыть' }], true) }, 'Показать diff'),
+    h('button', { class: 'sm', onclick: send(true) }, 'Проверить'),
+    h('button', { class: 'sm danger', onclick: () => confirmBox('Выбросить черновик целиком?', async () => { await api('DELETE', '/nginx/draft'); draftBar(); }, 'Выбросить') }, 'Отменить'),
+    h('button', { class: 'sm primary', onclick: send(false) }, 'Применить')));
+}
+window.addEventListener('hashchange', () => setTimeout(draftBar, 100));
+
+async function overviewTab(body) {
+  const o = await api('GET', '/nginx/overview');
+  const caps = o.capabilities;
+  const m = /Active connections: (\d+)\s+server accepts handled requests\s+(\d+) (\d+) (\d+)\s+Reading: (\d+) Writing: (\d+) Waiting: (\d+)/.exec(o.status || '');
+  const toggle = guard(async () => {
+    const g = (await api('GET', '/nginx/global')).config;
+    g.status = !o.status_enabled;
+    await api('PUT', '/nginx/global', g);
+    checkPending(); body.replaceChildren(); await overviewTab(body);
+  });
+  body.append(h('div', { class: 'grid' },
+    h('div', { class: 'card' }, h('h2', {}, 'Состояние'), h('p', {}, badge(o.ok ? 'конфигурация корректна' : 'ошибка конфигурации', o.ok ? 'ok' : 'err')), h('p', { class: 'small muted' }, caps.version + ' · доменов: ' + o.sites + (o.draft ? ' · в черновике файлов: ' + o.draft : '')), o.ok ? null : h('pre', { class: 'log errbox' }, o.test)),
+    h('div', { class: 'card' }, h('h2', {}, 'Соединения'), m ? h('table', { class: 'kv' }, h('tbody', {}, [['Активных', m[1]], ['Читают / пишут / ждут', `${m[5]} / ${m[6]} / ${m[7]}`], ['Принято с запуска', m[2]], ['Запросов с запуска', m[4]]].map(([k, v]) => h('tr', {}, h('td', {}, k), h('td', {}, v))))) : h('p', { class: 'muted small' }, o.status_enabled ? 'Страница счётчиков не отвечает.' : 'Счётчики берутся из stub_status на локальном адресе 127.0.0.1:18089.'),
+      h('button', { class: 'sm', onclick: toggle }, o.status_enabled ? 'Выключить счётчики' : 'Включить счётчики')),
+    h('div', { class: 'card' }, h('h2', {}, 'Модули сборки'), h('div', { class: 'row badges' }, caps.modules.map(x => badge(x.replace(/^http_|_module$/g, '')))))),
+    h('div', { class: 'card' }, h('h2', {}, 'Последние записи error.log'), h('pre', { class: 'log' }, o.errors || '(пусто)')));
+}
+
+async function toolsTab(body) {
+  const sites = await api('GET', '/sites');
+  const pick = h('select', { 'aria-label': 'Домен' }, sites.map(s => h('option', { value: s.id }, s.domain)));
+  const tester = h('div');
+  const drawTester = () => {
+    const s = sites.find(x => x.id === pick.value);
+    tester.replaceChildren(s ? urlTester(async () => (await api('GET', `/sites/${s.id}/config`)).config, 'http://' + s.domain + '/') : h('p', { class: 'muted' }, 'Сайтов пока нет'));
+  };
+  pick.addEventListener('change', drawTester); drawTester();
+  let dump = '';
+  const q = h('input', { type: 'search', class: 'filter', placeholder: 'Найти директиву, например client_max_body_size', 'aria-label': 'Поиск директивы' });
+  const out = h('pre', { class: 'log tall' });
+  const draw = () => {
+    const needle = q.value.trim().toLowerCase();
+    if (!needle) { out.textContent = dump; return; }
+    let file = '', line = 0;
+    const hits = [];
+    for (const l of dump.split('\n')) {
+      const m = /^# configuration file (.+):$/.exec(l);
+      if (m) { file = m[1]; line = 0; continue; }
+      line++;
+      if (l.toLowerCase().includes(needle)) hits.push(`${file}:${line}  ${l.trim()}`);
+    }
+    out.textContent = hits.join('\n') || 'Не найдено';
+  };
+  q.addEventListener('input', () => { if (dump) draw(); });
+  const load = guard(async () => { out.textContent = 'Читаю…'; dump = (await api('GET', '/nginx/effective')).content; draw(); });
+  body.append(h('div', { class: 'card' }, h('h2', {}, 'Проверка адреса'), h('p', { class: 'muted small' }, 'Какой server и location обработают запрос.'), pick, tester),
+    h('div', { class: 'card' }, h('h2', {}, 'Действующая конфигурация'), h('p', { class: 'muted small' }, 'Всё, что читает nginx (nginx -T), только для просмотра. Поиск показывает файл и строку.'), h('div', { class: 'row' }, q, h('button', { onclick: load }, 'Показать')), out));
 }
 const wsURL = p => (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + p;
 
@@ -1328,22 +1415,27 @@ async function settingsTab(body) {
   card.append(h('p', { class: 'muted small' }, 'Настройки из nginx.conf. Пустое поле — директивы нет и действует значение nginx. Каждое сохранение попадает в «Историю».'),
     h('div', { class: 'chips' }, h('span', { class: 'muted small' }, 'Пресет:'), r.presets.map(p => h('button', { class: 'sm', title: p.help, onclick: preset(p) }, p.title))),
     search, ...sections, warn,
-    h('div', { class: 'row actions-bar' }, counter, h('button', { onclick: send(true) }, 'Проверить'), h('button', { class: 'primary', onclick: send(false) }, 'Сохранить и применить')), res);
+    h('div', { class: 'row actions-bar' }, counter, h('button', { onclick: send(true) }, 'Проверить'), h('button', { title: 'Отложить и применить вместе с другими правками', onclick: guard(async () => { await api('PUT', '/nginx/settings', { values: values(), draft: true }); toast('Добавлено в черновик'); draftBar(); }) }, 'В черновик'), h('button', { class: 'primary', onclick: send(false) }, 'Сохранить и применить')), res);
   body.replaceChildren(card);
   mark();
 }
 
 async function pageWebServer(main, sub) {
-  const tab = ['conf', 'files', 'sites', 'history', 'objects'].includes(sub) ? sub : 'settings';
+  const tab = ['conf', 'files', 'sites', 'history', 'objects', 'overview', 'tools'].includes(sub) ? sub : 'settings';
   const body = h('div');
   const nginxTest = guard(async () => { const r = await api('POST', '/nginx/test'); modal('nginx -t', h('pre', { class: 'log ' + (r.ok ? 'okbox' : 'errbox') }, r.output || (r.ok ? 'Конфигурация корректна' : '(пусто)'))); });
   const reload = guard(async () => { await api('POST', '/nginx/reload'); toast('nginx перезагружен'); });
   main.append(pageHead('Веб-сервер', 'Конфигурация nginx: общие настройки, файлы и отдельные домены', h('button', { onclick: nginxTest }, 'Проверить конфигурацию'), h('button', { class: 'primary', onclick: reload }, 'Перезагрузить nginx')),
-    h('div', { class: 'seg versions' }, [['settings', 'Основные настройки'], ['objects', 'Upstream, кэш, зоны'], ['conf', 'nginx.conf'], ['files', 'conf.d и snippets'], ['sites', 'Домены'], ['history', 'История']].map(([k, l]) =>
+    h('div', { class: 'seg versions' }, [['settings', 'Основные настройки'], ['overview', 'Обзор'], ['tools', 'Инструменты'], ['objects', 'Upstream, кэш, зоны'], ['conf', 'nginx.conf'], ['files', 'conf.d и snippets'], ['sites', 'Домены'], ['history', 'История']].map(([k, l]) =>
       h('button', { class: k === tab ? 'on' : '', 'data-key': k, onclick: () => goTo(k === 'settings' ? 'webserver' : 'webserver/' + k) }, l))), body);
   const n = await api('GET', '/nginx');
   if (!n.installed) { body.append(empty('server', 'nginx не установлен', 'Установите его на странице «Мои сайты».', h('a', { class: 'btn primary', href: '#sites' }, 'К сайтам'))); return; }
-  if (tab === 'settings') {
+  draftBar();
+  if (tab === 'overview') {
+    await overviewTab(body);
+  } else if (tab === 'tools') {
+    await toolsTab(body);
+  } else if (tab === 'settings') {
     const box = h('div');
     body.append(box);
     await settingsTab(box);
@@ -1351,7 +1443,7 @@ async function pageWebServer(main, sub) {
     const c = await api('GET', '/nginx/file?name=nginx.conf');
     const files = (await api('GET', '/nginx/files')).files, hasBak = (files.find(f => f.name === 'nginx.conf') || {}).has_backup;
     const put = (v, check) => api('PUT', '/nginx/file', { name: 'nginx.conf', content: v, check });
-    const ed = confEditor(c.content, { tall: true, onCheck: v => put(v, true), onSave: v => put(v, false),
+    const ed = confEditor(c.content, { tall: true, name: 'nginx.conf', onCheck: v => put(v, true), onSave: v => put(v, false),
       extra: hasBak ? h('button', { title: 'Загрузить в редактор версию до последнего сохранения (сам файл не меняется, пока не нажмёте «Сохранить»)', onclick: guard(async () => { ed.set((await api('GET', '/nginx/file?name=nginx.conf&backup=1')).content); toast('Загружена предыдущая версия — нажмите «Сохранить», чтобы вернуть её'); }) }, 'Вернуть предыдущую') : null });
     body.append(h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Главный файл /etc/nginx/nginx.conf. Перед применением проверяется nginx -t; при ошибке прежний файл остаётся на месте. Ctrl+S — сохранить.'), ed.el));
   } else if (tab === 'files') {
@@ -1369,7 +1461,7 @@ async function pageWebServer(main, sub) {
     };
     const editFile = async name => {
       const c = await api('GET', '/nginx/file?name=' + encodeURIComponent(name)), put = (v, check) => api('PUT', '/nginx/file', { name, content: v, check });
-      modal(name, confEditor(c.content, { tall: true, onCheck: v => put(v, true), onSave: async v => { await put(v, false); load(); } }).el, [{ label: 'Закрыть' }], true);
+      modal(name, confEditor(c.content, { tall: true, name, onCheck: v => put(v, true), onSave: async v => { await put(v, false); load(); } }).el, [{ label: 'Закрыть' }], true);
     };
     const createFile = () => {
       const g = h('select', {}, h('option', { value: 'conf.d' }, 'conf.d (подключается автоматически)'), h('option', { value: 'snippets' }, 'snippets (подключать через include)'));
@@ -1404,15 +1496,20 @@ async function pageWebServer(main, sub) {
 async function historyTab(body) {
   const card = h('div', { class: 'card' });
   body.append(card);
-  const diffView = files => h('div', {}, files.length ? files.map(f => h('div', {}, h('h3', { class: 'mono' }, f.path),
+  const diffView = (files, restore) => h('div', {}, files.length ? files.map(f => h('div', {}, h('div', { class: 'row sp' }, h('h3', { class: 'mono' }, f.path),
+    restore ? h('button', { class: 'sm', onclick: () => confirmBox(`Вернуть только ${f.path} к версии ${restore}?`, async () => { await api('POST', `/nginx/history/${restore}/restore-file`, { path: f.path }); toast('Файл восстановлен'); document.querySelectorAll('.overlay:not(.pending)').forEach(x => x.remove()); load(); checkPending(); }, 'Вернуть') }, 'Вернуть этот файл') : null),
     diffLines(f.lines))) : h('p', { class: 'muted' }, 'Различий нет'));
   const show = (rev, current) => guard(async () => {
     const d = await api('GET', `/nginx/history/${rev.id}/diff` + (current ? '?current=1' : ''));
-    modal(current ? `Что изменилось после версии ${rev.id}` : `Версия ${rev.id}: ${rev.what}`, diffView(d.files), [{ label: 'Закрыть' }], true);
+    modal(current ? `Что изменилось после версии ${rev.id}` : `Версия ${rev.id}: ${rev.what}`, diffView(d.files, current ? rev.id : 0), [{ label: 'Закрыть' }], true);
   });
   const load = async () => {
     const r = await api('GET', '/nginx/history');
-    card.replaceChildren(h('h2', {}, 'История конфигурации'), h('p', { class: 'muted small' }, 'Снимок всех файлов nginx после каждого изменения, хранятся последние 100. Правки по SSH появляются как «изменения в обход панели». Возврат к версии проходит те же проверки, что и любое изменение.'),
+    const opts = sel => r.revisions.map((v, i) => h('option', { value: v.id, selected: i === sel }, `${v.id}: ${v.what}`));
+    const from = h('select', { 'aria-label': 'Сравнить версию', class: 'w-m' }, opts(1)), to = h('select', { 'aria-label': 'С версией', class: 'w-m' }, opts(0));
+    const compare = r.revisions.length > 1 ? h('div', { class: 'row gap-b' }, h('span', { class: 'small' }, 'Сравнить'), from, h('span', { class: 'small' }, 'с'), to,
+      h('button', { class: 'sm', onclick: guard(async () => { const d = await api('GET', `/nginx/history/compare?from=${from.value}&to=${to.value}`); modal(`Версии ${from.value} → ${to.value}`, diffView(d.files), [{ label: 'Закрыть' }], true); }) }, 'Показать')) : null;
+    card.replaceChildren(h('h2', {}, 'История конфигурации'), h('p', { class: 'muted small' }, 'Снимок всех файлов nginx после каждого изменения, хранятся последние 100. Правки по SSH появляются как «изменения в обход панели». Возврат к версии проходит те же проверки, что и любое изменение.'), compare || '',
       table(['№', 'Когда', 'Кто', 'Что', ['Файлы', 'hide-s'], ''], r.revisions.map((v, i) => h('tr', { 'data-rev': v.id }, h('td', {}, v.id), h('td', { class: 'small' }, fmtDate(v.time)), h('td', {}, v.who), h('td', {}, v.what),
         h('td', { class: 'small muted mono hide-s wrap' }, (v.files || []).map(f => f.replace('/etc/nginx/', '')).join(', ')),
         actionsCell(h('button', { class: 'sm', onclick: show(v, false) }, 'Изменения'),
