@@ -30,6 +30,9 @@ type procRequest struct {
 	Targets  []system.Target `json:"targets"`
 	Signal   string          `json:"signal"`
 	Nice     int             `json:"nice"`
+	Class    int             `json:"class"`
+	Level    int             `json:"level"`
+	CPUs     []int           `json:"cpus"`
 	Password string          `json:"password"`
 	TOTP     string          `json:"totp"`
 }
@@ -177,8 +180,13 @@ func (a *App) procAction(w http.ResponseWriter, r *http.Request, action string, 
 			outcome = res.Error
 		}
 		what := strings.ToUpper(in.Signal)
-		if action == "process.nice" {
+		switch action {
+		case "process.nice":
 			what = "nice " + strconv.Itoa(in.Nice)
+		case "process.ionice":
+			what = fmt.Sprintf("ionice %d/%d", in.Class, in.Level)
+		case "process.affinity":
+			what = fmt.Sprint("ядра ", in.CPUs)
 		}
 		a.audit(r, action, fmt.Sprintf("%d %s %s: %s", t.PID, names[t.PID], what, outcome))
 		results = append(results, res)
@@ -192,6 +200,14 @@ func (a *App) handleProcSignal(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleProcNice(w http.ResponseWriter, r *http.Request) {
 	a.procAction(w, r, "process.nice", func(in procRequest, t system.Target) error { return system.Renice(t, in.Nice) })
+}
+
+func (a *App) handleProcIONice(w http.ResponseWriter, r *http.Request) {
+	a.procAction(w, r, "process.ionice", func(in procRequest, t system.Target) error { return system.IONice(t, in.Class, in.Level) })
+}
+
+func (a *App) handleProcAffinity(w http.ResponseWriter, r *http.Request) {
+	a.procAction(w, r, "process.affinity", func(in procRequest, t system.Target) error { return system.SetAffinity(t, in.CPUs) })
 }
 
 // ---------- файлы конфигурации nginx ----------

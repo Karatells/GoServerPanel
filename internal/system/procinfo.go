@@ -26,7 +26,10 @@ type SysInfo struct {
 	DiskRead  float64    `json:"disk_read"`
 	DiskWrite float64    `json:"disk_write"`
 	Temp      float64    `json:"temp,omitempty"`
-	uptime    float64
+	Freq      []int      `json:"freq,omitempty"` // МГц по ядрам
+	// PSI: доля времени за 10 с, когда задачи ждали ресурс (cpu, memory, io)
+	Pressure map[string]float64 `json:"pressure,omitempty"`
+	uptime   float64
 }
 
 type statLine struct {
@@ -127,6 +130,31 @@ func (p *ProcMonitor) sysInfo(cores [][2]uint64, since time.Duration) SysInfo {
 		s.CPU = busy / float64(len(cores))
 	}
 	p.prevCores = cores
+	for _, res := range []string{"cpu", "memory", "io"} {
+		b, err := os.ReadFile(root + "/pressure/" + res)
+		if err != nil {
+			continue
+		}
+		if _, after, ok := strings.Cut(string(b), "some avg10="); ok {
+			v, _, _ := strings.Cut(after, " ")
+			if n, err := strconv.ParseFloat(v, 64); err == nil {
+				if s.Pressure == nil {
+					s.Pressure = map[string]float64{}
+				}
+				s.Pressure[res] = n
+			}
+		}
+	}
+	if p.Root == "" {
+		for i := range cores {
+			b, err := os.ReadFile("/sys/devices/system/cpu/cpu" + strconv.Itoa(i) + "/cpufreq/scaling_cur_freq")
+			if err != nil {
+				break
+			}
+			khz, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+			s.Freq = append(s.Freq, khz/1000)
+		}
+	}
 	if b, err := os.ReadFile(root + "/loadavg"); err == nil {
 		f := strings.Fields(string(b))
 		for i := 0; i < 3 && i < len(f); i++ {

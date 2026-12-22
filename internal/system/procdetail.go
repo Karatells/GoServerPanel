@@ -78,21 +78,24 @@ type Thread struct {
 
 // Detail — карточка процесса.
 type Detail struct {
-	PID     int               `json:"pid"`
-	Name    string            `json:"name"`
-	Cmd     string            `json:"cmd"`
-	Exe     string            `json:"exe"`
-	Cwd     string            `json:"cwd"`
-	Unit    string            `json:"unit"`
-	Parents []Parent          `json:"parents"`
-	Memory  map[string]uint64 `json:"memory"` // байты
-	Files   []string          `json:"files"`
-	FDCount int               `json:"fd_count"`
-	Sockets []Socket          `json:"sockets"`
-	Threads []Thread          `json:"threads"`
-	Env     []string          `json:"env"`
-	Limits  []string          `json:"limits"`
-	Cgroup  map[string]string `json:"cgroup"`
+	IOClass  int               `json:"io_class"` // 0 — не задано
+	IOLevel  int               `json:"io_level"`
+	Affinity []int             `json:"affinity"`
+	PID      int               `json:"pid"`
+	Name     string            `json:"name"`
+	Cmd      string            `json:"cmd"`
+	Exe      string            `json:"exe"`
+	Cwd      string            `json:"cwd"`
+	Unit     string            `json:"unit"`
+	Parents  []Parent          `json:"parents"`
+	Memory   map[string]uint64 `json:"memory"` // байты
+	Files    []string          `json:"files"`
+	FDCount  int               `json:"fd_count"`
+	Sockets  []Socket          `json:"sockets"`
+	Threads  []Thread          `json:"threads"`
+	Env      []string          `json:"env"`
+	Limits   []string          `json:"limits"`
+	Cgroup   map[string]string `json:"cgroup"`
 }
 
 const maxList = 500
@@ -114,6 +117,11 @@ func (p *ProcMonitor) Details(t Target, reveal bool) (Detail, error) {
 		return d, fmt.Errorf("процесс уже завершён, номер %d занят другим", t.PID)
 	}
 	d.Name = st.name
+	d.Affinity = []int{}
+	if p.Root == "" {
+		d.IOClass, d.IOLevel = IOPriority(t.PID)
+		d.Affinity = Affinity(t.PID)
+	}
 	mask, maskEnv := MaskSecrets, MaskEnv
 	if reveal {
 		mask = func(s string) string { return s }

@@ -278,3 +278,7 @@ textarea.code.tiny { min-height: 64px; height: 64px; }
   .sub.location > .row:first-child input { flex: 1 1 100%; }
 }
 .hidden { display: none; }
+.ptable .table-wrap.virtual { max-height: 72vh; overflow: auto; }
+.ptable .virtual thead th { position: sticky; top: 0; background: var(--panel); z-index: 1; }
+.ptable .virtual td { white-space: nowrap; }
+svg.graph { display: block; width: 100%; height: 90px; color: var(--accent); border: 1px solid var(--border); border-radius: 8px; }

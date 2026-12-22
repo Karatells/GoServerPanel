@@ -61,6 +61,7 @@ type ProcMonitor struct {
 	prevNet   [2]uint64
 	prevDisk  [2]uint64
 	lastPorts bool
+	history   []Point
 }
 
 func (p *ProcMonitor) root() string {
@@ -192,6 +193,12 @@ func (p *ProcMonitor) List(ports bool) (ProcList, error) {
 		out.Procs = append(out.Procs, pr)
 	}
 	sort.Slice(out.Procs, func(i, j int) bool { return out.Procs[i].PID < out.Procs[j].PID })
+	if dTotal > 0 && sys.MemTotal > 0 {
+		p.history = append(p.history, Point{CPU: sys.CPU, Mem: float64(sys.MemUsed) / float64(sys.MemTotal) * 100})
+		if len(p.history) > historyLen {
+			p.history = p.history[len(p.history)-historyLen:]
+		}
+	}
 	p.prev, p.prevIO, p.prevTotal, p.prevAt, p.last, p.lastPorts = cur, curIO, total, time.Now(), out, ports
 	return out, nil
 }
