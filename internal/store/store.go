@@ -103,6 +103,8 @@ type SiteOptions struct {
 	Headers          []Header   `json:"headers,omitempty"`
 	CORSOrigins      []string   `json:"cors_origins,omitempty"`
 	Pool             PHPPool    `json:"php_pool"`
+	AccessLog        string     `json:"access_log,omitempty"` // "" — combined, off, json
+	LogBuffer        bool       `json:"log_buffer,omitempty"`
 	Locations        []Location `json:"locations,omitempty"`
 }
 

@@ -277,3 +277,4 @@ textarea.code.tiny { min-height: 64px; height: 64px; }
   .sub.location > .row:first-child select, .sub.location > select { width: 100%; }
   .sub.location > .row:first-child input { flex: 1 1 100%; }
 }
+.hidden { display: none; }

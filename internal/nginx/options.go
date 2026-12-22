@@ -141,6 +141,15 @@ func validateOptions(s *store.Site) error {
 	if (len(o.AuthUsers) > 0 || o.DefaultServer || o.Maintenance) && !siteIDRe.MatchString(s.ID) && s.ID != "" {
 		return fmt.Errorf("некорректный идентификатор сайта")
 	}
+	switch o.AccessLog {
+	case "", "off":
+	case "json":
+		if !siteIDRe.MatchString(s.ID) && s.ID != "" {
+			return fmt.Errorf("некорректный идентификатор сайта")
+		}
+	default:
+		return fmt.Errorf("неизвестный формат журнала %q", o.AccessLog)
+	}
 	if p := &o.Pool; p.Enabled {
 		if s.PHPVersion == "" {
 			return fmt.Errorf("отдельный пул PHP требует выбранной версии PHP")
@@ -213,6 +222,10 @@ func optVar(prefix string, s store.Site) string { return "gsp_" + prefix + "_" +
 func httpLevel(s store.Site) string {
 	o := s.Options
 	var b strings.Builder
+	if o.AccessLog == "json" {
+		fmt.Fprintf(&b, "log_format %s escape=json '{\"time\":\"$time_iso8601\",\"ip\":\"$remote_addr\",\"method\":\"$request_method\",\"uri\":\"$request_uri\",'\n"+
+			"    '\"status\":$status,\"bytes\":$body_bytes_sent,\"time_s\":$request_time,\"referer\":\"$http_referer\",\"agent\":\"$http_user_agent\"}';\n", optVar("json", s))
+	}
 	if o.RateLimit > 0 {
 		fmt.Fprintf(&b, "limit_req_zone $binary_remote_addr zone=%s:10m rate=%dr/s;\n", optVar("req", s), o.RateLimit)
 	}
@@ -362,4 +375,22 @@ func (m *Manager) RestoreAuth(s store.Site) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.writeAuth(s)
+}
+
+func accessLog(s store.Site, logDir string) string {
+	if s.Options.AccessLog == "off" {
+		return "off"
+	}
+	v := logDir + "/" + s.Domain + ".access.log"
+	format := ""
+	if s.Options.AccessLog == "json" {
+		format = " " + optVar("json", s)
+	}
+	if s.Options.LogBuffer {
+		if format == "" {
+			format = " combined"
+		}
+		format += " buffer=32k flush=5s"
+	}
+	return v + format
 }

@@ -143,6 +143,9 @@ func Validate(s *store.Site, wwwRoot string) error {
 			return fmt.Errorf("код редиректа должен быть 301/302/307/308")
 		}
 	}
+	if err := checkRedirects(s.Redirects); err != nil {
+		return err
+	}
 	if err := validateOptions(s); err != nil {
 		return err
 	}
@@ -252,7 +255,7 @@ func render(s store.Site, tls *TLS, phpSock, logDir, gate, authFile string) stri
 		var l strings.Builder
 		fmt.Fprintf(&l, "    server_name %s;\n", names)
 		fmt.Fprintf(&l, "    client_max_body_size %s;\n", s.MaxBody)
-		fmt.Fprintf(&l, "    access_log %s/%s.access.log;\n", logDir, s.Domain)
+		fmt.Fprintf(&l, "    access_log %s;\n", accessLog(s, logDir))
 		fmt.Fprintf(&l, "    error_log %s/%s.error.log;\n", logDir, s.Domain)
 		if s.Root != "" {
 			index := "index.php index.html index.htm"

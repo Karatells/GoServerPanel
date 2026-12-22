@@ -446,6 +446,7 @@ async function pageSites(main) {
   }).catch(() => { });
   main.append(banner, pageHead('Сайты', null, search,
     h('button', { onclick: guard(async () => { const r = await api('POST', '/nginx/test'); modal('nginx -t', h('pre', { class: 'log' }, r.output || '(пусто)')); }) }, 'Проверить nginx'),
+    isAdmin() ? importSite(() => load()) : null,
     isAdmin() ? h('button', { class: 'primary', onclick: () => siteForm(null, load) }, '+ Добавить сайт') : null), grid);
   function confirmSiteDelete(s) {
     const purge = check('Также удалить файлы сайта', false);
@@ -469,6 +470,8 @@ async function pageSites(main) {
         isAdmin() ? h('button', { class: 'sm primary', onclick: () => siteForm(s, load) }, 'Изменить') : null,
         h('button', { class: 'sm', onclick: guard(() => siteConfig(s, load)) }, 'Конфиг'),
         isAdmin() ? h('button', { class: 'sm', onclick: () => siteLogs(s) }, 'Логи') : null,
+        isAdmin() && !s.raw_config ? h('button', { class: 'sm', title: 'Новый сайт с такими же настройками', onclick: () => siteForm(siteTemplate(s), load) }, 'Клонировать') : null,
+        isAdmin() && !s.raw_config ? h('button', { class: 'sm', title: 'Сохранить настройки в файл', onclick: () => exportSite(s) }, 'Экспорт') : null,
         isAdmin() ? h('button', { class: 'sm danger push', onclick: () => confirmSiteDelete(s) }, 'Удалить') : null))));
     if (!list.length) grid.replaceChildren(sites.length ? h('div', { class: 'muted' }, 'Ничего не найдено') : empty('globe', 'Сайтов пока нет', 'Добавьте домен или установите CMS.'));
   };
@@ -507,6 +510,8 @@ function siteOptions(o) {
     h('button', { class: 'sm danger', onclick: () => { headers.splice(i, 1); drawH(); } }, '✕'))));
   drawH();
   const cors = area(o.cors_origins, 'https://app.example.com или *');
+  const logFmt = h('select', {}, [['', 'обычный (combined)'], ['json', 'JSON'], ['off', 'не вести']].map(([v, l]) => h('option', { value: v, selected: v === (o.access_log || '') }, l)));
+  const logBuf = check('Писать журнал порциями (меньше нагрузки на диск)', o.log_buffer);
   const p = o.php_pool || {};
   const own = check('Отдельный пул PHP-FPM для этого домена', p.enabled), errs = check('Показывать ошибки PHP посетителям', p.display_errors);
   const children = num(p.max_children, '5'), memory = h('input', { value: p.memory_limit || '', placeholder: 'как в php.ini, например 256M' }),
@@ -516,14 +521,14 @@ function siteOptions(o) {
   own.input.addEventListener('change', syncPool); syncPool();
   return {
     php: h('div', {}, h('p', { class: 'muted small' }, 'По умолчанию все сайты одной версии PHP используют общий пул. Отдельный пул даёт сайту свои лимиты, свой каталог сессий и запрещает скриптам читать чужие сайты (open_basedir). Процессы запускаются только при запросах и работают от того же пользователя веб-сервера.'), own.el, poolBox),
-    main: h('div', {}, ipv6.el, def.el, canon.el, maint.el, field('Адреса без режима обслуживания', maintAllow)),
+    main: h('div', {}, ipv6.el, def.el, canon.el, maint.el, field('Адреса без режима обслуживания', maintAllow), field('Журнал запросов', logFmt), logBuf.el),
     secure: h('div', {}, field('HSTS', hsts, 'Браузер запомнит, что сайт доступен только по HTTPS, на весь срок. Отменить это на стороне посетителя нельзя.'), hstsSub.el),
     files: h('div', {}, field('Обработка адресов (try_files)', tryf), field('Индексные файлы', index), autoindex.el, field('Страница 404', p404, 'Путь внутри сайта'), field('Страница ошибок 500/502/504', p50)),
     access: h('div', {}, field('Разрешить только этим адресам', allow), field('Запретить адресам', deny),
       h('h3', {}, 'Вход по паролю (Basic Auth)'), uBox, h('button', { class: 'sm', onclick: () => { users.push({ name: '', saved: false }); drawU(); } }, '+ пользователь'),
       h('h3', {}, 'Лимиты с одного IP'), field('Запросов в секунду', rate), field('Всплеск запросов', burst), field('Одновременных соединений', conn)),
     headers: h('div', {}, sec.el, h('h3', {}, 'Свои заголовки'), hBox, h('button', { class: 'sm', onclick: () => { headers.push({ name: '', value: '' }); drawH(); } }, '+ заголовок'), field('CORS: каким сайтам разрешены запросы', cors)),
-    values: () => ({ ipv6: ipv6.get(), default_server: def.get(), canonical_host: canon.get(), maintenance: maint.get(), maintenance_allow: lines(maintAllow),
+    values: () => ({ access_log: logFmt.value, log_buffer: logBuf.get(), ipv6: ipv6.get(), default_server: def.get(), canonical_host: canon.get(), maintenance: maint.get(), maintenance_allow: lines(maintAllow),
       hsts: +hsts.value, hsts_subdomains: hstsSub.get(), try_files: tryf.value, index: lines(index), autoindex: autoindex.get(), page_404: p404.value.trim(), page_50x: p50.value.trim(),
       allow: lines(allow), deny: lines(deny), auth_users: users.map(u => ({ name: u.name, password: u.password || '' })), rate_limit: +rate.value || 0, rate_burst: +burst.value || 0, conn_limit: +conn.value || 0,
       security_headers: sec.get(), headers, cors_origins: lines(cors),
@@ -607,8 +612,50 @@ function urlTester(getConfig, initial) {
   return h('div', { class: 'gap-t url-tester' }, h('div', { class: 'row' }, input, h('button', { class: 'sm', onclick: run }, 'Проверить URL')), out);
 }
 
+// «/old /new 301» по строке на редирект.
+function redirectImport(list, redraw) {
+  const t = h('textarea', { class: 'code tiny', spellcheck: 'false', placeholder: '/old /new\n/shop https://shop.example.com 302' });
+  const add = () => {
+    const bad = [], add = [];
+    for (const line of t.value.split('\n').map(x => x.trim()).filter(x => x && !x.startsWith('#'))) {
+      const [from, to, code = '301'] = line.split(/\s+/);
+      if (from?.startsWith('/') && to && [301, 302, 307, 308].includes(+code)) add.push({ from, to, code: +code });
+      else bad.push(line);
+    }
+    list.push(...add); redraw(); t.value = bad.join('\n');
+    toast('Добавлено редиректов: ' + add.length + (bad.length ? ', не разобрано строк: ' + bad.length : ''), bad.length > 0);
+  };
+  return h('details', { class: 'section redirect-import' }, h('summary', {}, 'Импорт списком'), t, h('button', { class: 'sm', onclick: add }, 'Добавить из списка'), h('p', { class: 'muted small' }, 'Строка: откуда куда [код]. Циклы и повторы проверяются при сохранении.'));
+}
+
+// Копия настроек для нового домена: всё, что привязано к старому, убирается.
+function siteTemplate(s) {
+  const { id, created, cms, enabled, raw_config, ...rest } = JSON.parse(JSON.stringify(s));
+  const options = rest.options || {};
+  delete options.default_server; delete options.auth_users; delete options.canonical_host;
+  return { ...rest, domain: '', aliases: [], root: '', cert_id: '', force_https: false, options: { ...options, hsts: 0 } };
+}
+
+function exportSite(s) {
+  const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(s, null, 2)], { type: 'application/json' })), download: s.domain + '.json' });
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function importSite(done) {
+  const input = h('input', { type: 'file', accept: '.json,application/json', class: 'hidden', 'aria-label': 'Файл настроек сайта' });
+  input.addEventListener('change', guard(async () => {
+    let s;
+    try { s = JSON.parse(await input.files[0].text()); } catch { return toast('Это не JSON-файл настроек сайта', true); }
+    if (!s || typeof s.domain !== 'string') return toast('Это не JSON-файл настроек сайта', true);
+    // домен из файла оставляем, привязки к серверу-источнику — нет
+    siteForm({ ...siteTemplate(s), domain: s.domain, aliases: s.aliases || [] }, done);
+  }));
+  return h('span', {}, h('button', { onclick: () => input.click() }, 'Импорт'), input);
+}
+
 async function siteForm(s, done, startTab) {
-  const isNew = !s;
+  const isNew = !s || !s.id;
   s = s || { domain: '', aliases: [], root: '', php_version: '', force_https: false, cert_id: '', proxies: [], redirects: [], cache: true, max_body: '64m' };
   let php, pki;
   try { [php, pki] = await Promise.all([api('GET', '/php'), api('GET', '/pki')]); } catch (e) { return toast(e.message, true); }
@@ -654,7 +701,7 @@ async function siteForm(s, done, startTab) {
       field('Версия PHP', phpSel, 'Показаны установленные версии. Другие — в разделе «PHP».'), field('Максимальный размер запроса', maxBody), cache.el, opt.main),
     secure: h('div', {}, field('Сертификат', certSel, 'Выпускаются в разделе «SSL».'), force.el, opt.secure, prot.el, protNote),
     routes: h('div', {}, h('h3', {}, 'Reverse proxy'), h('p', { class: 'muted small' }, 'Несколько адресов через запятую — балансировка. После адреса можно указать параметры: http://10.0.0.1:80 weight=3, http://10.0.0.2:80 backup.'), pBox, h('button', { class: 'sm', onclick: () => { proxies.push({ path: '/', upstreams: [], websocket: false, balance: 'round_robin' }); drawP(); } }, '+ правило прокси'),
-      h('h3', {}, 'Редиректы'), rBox, h('button', { class: 'sm', onclick: () => { redirects.push({ from: '', to: '', code: 301 }); drawR(); } }, '+ редирект'), h('h3', {}, 'Маршруты (location)'), locBox),
+      h('h3', {}, 'Редиректы'), rBox, h('button', { class: 'sm', onclick: () => { redirects.push({ from: '', to: '', code: 301 }); drawR(); } }, '+ редирект'), redirectImport(redirects, () => drawR()), h('h3', {}, 'Маршруты (location)'), locBox),
   };
   const tabs = h('div'), body = h('div', { class: 'tab-body' });
   const show = k => {
@@ -1230,13 +1277,14 @@ async function foreignSites(box) {
   const view = f => () => modal(f.path, h('div', {}, h('p', { class: 'muted small' }, 'Только чтение.'), h('pre', { class: 'log' }, f.content),
     f.names.length ? urlTester(async () => f.content, (f.tls ? 'https://' : 'http://') + (f.names.find(n => /^[a-z0-9.-]+$/i.test(n)) || 'localhost') + '/') : null), [{ label: 'Закрыть' }], true);
   box.replaceChildren(h('div', { class: 'card' }, h('h2', {}, 'Конфиги, созданные не панелью'),
-    h('p', { class: 'muted small' }, 'Панель их показывает, но не меняет.'),
+    h('p', { class: 'muted small' }, 'Панель их показывает и не меняет, пока вы не возьмёте сайт под управление.'),
     table(['Домены', ['Слушает', 'hide-s'], ['Корень / прокси', 'hide-s'], 'Состояние', ''], list.map(f => h('tr', { 'data-foreign': f.path },
       h('td', { class: 'wrap' }, h('div', {}, join(f.names)), h('div', { class: 'small muted mono' }, f.path)),
       h('td', { class: 'small mono hide-s' }, join(f.listen)),
       h('td', { class: 'small mono hide-s wrap' }, join([...f.roots, ...f.proxies, ...f.php])),
       h('td', {}, badge(f.enabled ? 'включён' : 'выключен', f.enabled ? 'ok' : ''), f.error ? badge('не разбирается', 'err', f.error) : null),
-      actionsCell(h('button', { class: 'sm', onclick: view(f) }, 'Открыть')))), 'Таких конфигов нет')));
+      actionsCell(h('button', { class: 'sm', onclick: view(f) }, 'Открыть'),
+        h('button', { class: 'sm', disabled: !!f.blocked, title: f.blocked || '', onclick: () => confirmBox(`Взять ${join(f.names)} под управление панели? Конфиг переедет в файл gsp-….conf без изменений (режим «ручной конфиг»), исходный отключится, но останется в sites-available.`, async () => { await api('POST', '/nginx/foreign/adopt', { path: f.path }); toast('Сайт взят под управление'); renderShell(); }, 'Взять под управление') }, 'Под управление')))), 'Таких конфигов нет')));
 }
 
 // ---------- Файлы ----------

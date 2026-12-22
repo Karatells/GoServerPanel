@@ -323,3 +323,43 @@ func renderProxy(b *strings.Builder, p store.ProxyRule, group string) {
 	}
 	b.WriteString("    }\n")
 }
+
+// checkRedirects: location — это префикс, поэтому «/old» → «/old-new» уже петля.
+func checkRedirects(list []store.Redirect) error {
+	seen := map[string]bool{}
+	for _, r := range list {
+		if seen[r.From] {
+			return fmt.Errorf("редирект с %q задан дважды", r.From)
+		}
+		seen[r.From] = true
+	}
+	next := func(to string) (store.Redirect, bool) {
+		var best store.Redirect
+		found := false
+		if !strings.HasPrefix(to, "/") || strings.HasPrefix(to, "//") {
+			return best, false
+		}
+		to, _, _ = strings.Cut(to, "?")
+		for _, r := range list {
+			if strings.HasPrefix(to, r.From) && len(r.From) > len(best.From) {
+				best, found = r, true
+			}
+		}
+		return best, found
+	}
+	for _, r := range list {
+		visited := map[string]bool{r.From: true}
+		for cur := r; ; {
+			n, ok := next(cur.To)
+			if !ok {
+				break
+			}
+			if visited[n.From] {
+				return fmt.Errorf("редирект %q → %q зацикливается", r.From, r.To)
+			}
+			visited[n.From] = true
+			cur = n
+		}
+	}
+	return nil
+}

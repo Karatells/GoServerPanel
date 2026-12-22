@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"goserverpanel/internal/nginx"
+	"goserverpanel/internal/store"
 )
 
 func (a *App) handleNginxSimulate(w http.ResponseWriter, r *http.Request) {
@@ -67,5 +68,60 @@ func (a *App) handleUpstreamCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleNginxForeign(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, 200, a.Nginx.ForeignSites())
+	type item struct {
+		nginx.Foreign
+		Blocked string `json:"blocked,omitempty"` // почему нельзя взять под управление
+	}
+	out := []item{}
+	for _, f := range a.Nginx.ForeignSites() {
+		it := item{Foreign: f}
+		if err := a.Nginx.Adoptable(f); err != nil {
+			it.Blocked = err.Error()
+		} else if len(f.Domains()) == 0 {
+			it.Blocked = "в server_name нет обычного доменного имени"
+		}
+		out = append(out, it)
+	}
+	writeJSON(w, 200, out)
+}
+
+// handleNginxAdopt переносит чужой конфиг в сайт панели в режиме «ручной конфиг».
+func (a *App) handleNginxAdopt(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Path string }
+	if !decode(w, r, &in) {
+		return
+	}
+	f, ok := a.Nginx.ForeignByPath(in.Path)
+	if !ok {
+		fail(w, 404, "конфиг не найден")
+		return
+	}
+	if err := a.Nginx.Adoptable(f); err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	names := f.Domains()
+	if len(names) == 0 {
+		fail(w, 400, "в server_name нет обычного доменного имени")
+		return
+	}
+	s := store.Site{ID: store.NewID(), Domain: names[0], Aliases: names[1:], Enabled: f.Enabled, RawConfig: f.Content, Created: time.Now()}
+	if err := nginx.Validate(&s, a.Cfg.WWWRoot); err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	if err := a.checkSiteRefs(&s, s.ID); err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	if err := a.Nginx.Adopt(a.nginxNote(r, "взят под управление "+s.Domain, false), s, f); err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	if err := a.Store.Update(func(d *store.Data) error { d.Sites = append(d.Sites, s); return nil }); err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	a.audit(r, "nginx.adopt", s.Domain)
+	writeJSON(w, 201, publicSite(s))
 }

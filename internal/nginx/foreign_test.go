@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"goserverpanel/internal/store"
 )
 
 func TestForeignSites(t *testing.T) {
@@ -29,5 +31,25 @@ func TestForeignSites(t *testing.T) {
 	l, off := got[0], got[1]
 	if !l.Enabled || !l.TLS || l.Names[0] != "old.test" || l.Proxies[0] != "http://127.0.0.1:1" || off.Enabled || off.Roots[0] != "/srv/off" {
 		t.Fatalf("%+v %+v", l, off)
+	}
+}
+
+func TestRedirectLoops(t *testing.T) {
+	r := func(pairs ...string) []store.Redirect {
+		var out []store.Redirect
+		for i := 0; i < len(pairs); i += 2 {
+			out = append(out, store.Redirect{From: pairs[i], To: pairs[i+1], Code: 301})
+		}
+		return out
+	}
+	for name, list := range map[string][]store.Redirect{
+		"self": r("/a", "/a"), "prefix": r("/old", "/old-new"), "cycle": r("/a/", "/b/", "/b/", "/a/x"), "root": r("/", "/x"), "dup": r("/a", "/x", "/a", "/y"),
+	} {
+		if checkRedirects(list) == nil {
+			t.Errorf("%s: должно отклоняться", name)
+		}
+	}
+	if err := checkRedirects(r("/a", "/b", "/b", "/c", "/d", "https://example.com/d", "/e/", "/f?x=/e/")); err != nil {
+		t.Error(err)
 	}
 }
