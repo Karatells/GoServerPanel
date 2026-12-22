@@ -13,7 +13,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -346,9 +345,34 @@ func (m *Manager) Restore(ctx context.Context, id int) error {
 
 // ---------- отложенное подтверждение ----------
 
-var riskyLine = regexp.MustCompile(`^\s*(listen|ssl_certificate|ssl_protocols|ssl_ciphers|ssl_verify_client|allow|deny|auth_basic|return\s+444)\b|default_server`)
+// riskyDirectives — директивы, затрагивающие порты, TLS и доступ (со всеми блоками),
+// и отдельно счётчик объявлений default_server.
+func riskyDirectives(conf string) (all []string, defaults int) {
+	f, err := Parse(conf)
+	if err != nil {
+		return []string{conf}, 0 // не разбирается — считаем любое изменение рискованным
+	}
+	var walk func([]*Node)
+	walk = func(nodes []*Node) {
+		for _, n := range nodes {
+			switch {
+			case n.Name == "listen" || n.Name == "allow" || n.Name == "deny" || strings.HasPrefix(n.Name, "ssl_") || strings.HasPrefix(n.Name, "auth_basic"),
+				n.Name == "return" && n.Value() == "444":
+				all = append(all, n.Name+" "+n.Value())
+				if strings.Contains(n.Value(), "default_server") {
+					defaults++
+				}
+			}
+			walk(n.Block)
+		}
+	}
+	walk(f.Nodes)
+	sort.Strings(all)
+	return
+}
 
-// risky: изменение существующего файла затрагивает порты, TLS или доступ.
+// risky: правка существующего файла меняет порты, TLS или доступ; новый файл — только
+// если объявляет себя сервером по умолчанию.
 func risky(before []saved, changes []change) bool {
 	old := map[string]saved{}
 	for _, s := range before {
@@ -359,10 +383,14 @@ func risky(before []saved, changes []change) bool {
 		if c.link != "" || !ok {
 			continue
 		}
-		for _, l := range Diff(string(s.data), string(c.data)) {
-			if (l.Op == "+" || l.Op == "-") && riskyLine.MatchString(l.Text) && (!s.absent || strings.Contains(l.Text, "default_server")) {
+		a, da := riskyDirectives(string(s.data))
+		b, db := riskyDirectives(string(c.data))
+		if s.absent {
+			if db > da {
 				return true
 			}
+		} else if strings.Join(a, "\n") != strings.Join(b, "\n") {
+			return true
 		}
 	}
 	return false

@@ -109,3 +109,28 @@ func TestDiff(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestRisky(t *testing.T) {
+	existing := func(a, b string) bool {
+		return risky([]saved{{path: "f", data: []byte(a)}}, []change{{path: "f", data: []byte(b)}})
+	}
+	for _, c := range [][2]string{
+		{"server { listen 80; }", "server { listen 81; }"},
+		{"# x\n", "server { listen 8098; return 204; }\n"},
+		{"server {\n}", "server { location / { deny all; } }"},
+		{"a b;", "ssl_protocols TLSv1.3;"},
+		{"server { listen 80; }", ""},
+	} {
+		if !existing(c[0], c[1]) {
+			t.Errorf("должно быть рискованно: %q → %q", c[0], c[1])
+		}
+	}
+	for _, c := range [][2]string{
+		{"server { listen 80; }", "server {\n    listen 80; # тот же порт\n    gzip on;\n}"},
+		{"gzip on;", "gzip off;"},
+	} {
+		if existing(c[0], c[1]) {
+			t.Errorf("не должно быть рискованно: %q → %q", c[0], c[1])
+		}
+	}
+}
