@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -47,6 +48,68 @@ func (a *App) siteTLS(s store.Site) *nginx.TLS {
 	}
 	if cert, key, ok := a.PKI.Paths(s.CertID); ok {
 		return &nginx.TLS{Cert: cert, Key: key}
+	}
+	return nil
+}
+
+// publicSite убирает хеши паролей из ответа.
+func publicSite(s store.Site) store.Site {
+	users := append([]store.AuthUser(nil), s.Options.AuthUsers...)
+	for i := range users {
+		users[i].Hash, users[i].Password = "", ""
+	}
+	s.Options.AuthUsers = users
+	return s
+}
+
+// keepHashes: пустой пароль в форме означает «не менять». Хеш из запроса не принимается.
+func keepHashes(s *store.Site, old store.Site) {
+	prev := map[string]string{}
+	for _, u := range old.Options.AuthUsers {
+		prev[u.Name] = u.Hash
+	}
+	for i := range s.Options.AuthUsers {
+		s.Options.AuthUsers[i].Hash = prev[s.Options.AuthUsers[i].Name]
+	}
+}
+
+// undoSite возвращает сайт в прежнее состояние после отката неподтверждённого изменения.
+func (a *App) undoSite(data []byte) {
+	var old store.Site
+	if json.Unmarshal(data, &old) != nil {
+		return
+	}
+	_ = a.Store.Update(func(d *store.Data) error {
+		for i := range d.Sites {
+			if d.Sites[i].ID == old.ID {
+				d.Sites[i] = old
+			}
+		}
+		return nil
+	})
+	_ = a.Nginx.RestoreAuth(old)
+}
+
+// siteNote подписывает изменение сайта; old — что вернуть, если его не подтвердят.
+func (a *App) siteNote(r *http.Request, what string, old store.Site, confirm bool) context.Context {
+	b, _ := json.Marshal(old)
+	return nginx.WithUndo(a.nginxNote(r, what, confirm), b)
+}
+
+func (a *App) checkDefaultServer(s store.Site) error {
+	if !s.Options.DefaultServer || !s.Enabled {
+		return nil
+	}
+	var other string
+	a.Store.View(func(d *store.Data) {
+		for _, o := range d.Sites {
+			if o.ID != s.ID && o.Enabled && o.Options.DefaultServer {
+				other = o.Domain
+			}
+		}
+	})
+	if other != "" {
+		return fmt.Errorf("сервером по умолчанию уже назначен %s", other)
 	}
 	return nil
 }
@@ -147,7 +210,11 @@ func (a *App) createSite(ctx context.Context, s *store.Site) error {
 	if err := a.checkSiteRefs(s, ""); err != nil {
 		return err
 	}
+	keepHashes(s, store.Site{})
 	s.ID, s.Created, s.Enabled = store.NewID(), time.Now(), true
+	if err := a.checkDefaultServer(*s); err != nil {
+		return err
+	}
 	if err := a.prepareRoot(s.Root, s.PHPVersion); err != nil {
 		return err
 	}
@@ -159,7 +226,11 @@ func (a *App) createSite(ctx context.Context, s *store.Site) error {
 
 func (a *App) handleSites(w http.ResponseWriter, r *http.Request) {
 	var list []store.Site
-	a.Store.View(func(d *store.Data) { list = append(list, d.Sites...) })
+	a.Store.View(func(d *store.Data) {
+		for _, s := range d.Sites {
+			list = append(list, publicSite(s))
+		}
+	})
 	if list == nil {
 		list = []store.Site{}
 	}
@@ -172,7 +243,7 @@ func (a *App) handleSiteGet(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "сайт не найден")
 		return
 	}
-	writeJSON(w, 200, s)
+	writeJSON(w, 200, publicSite(s))
 }
 
 func (a *App) handleSiteCreate(w http.ResponseWriter, r *http.Request) {
@@ -185,7 +256,7 @@ func (a *App) handleSiteCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.audit(r, "site.create", s.Domain)
-	writeJSON(w, 201, s)
+	writeJSON(w, 201, publicSite(s))
 }
 
 func (a *App) handleSiteUpdate(w http.ResponseWriter, r *http.Request) {
@@ -199,6 +270,7 @@ func (a *App) handleSiteUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.ID, s.Created, s.CMS = old.ID, old.Created, old.CMS
+	keepHashes(&s, old)
 	if err := nginx.Validate(&s, a.Cfg.WWWRoot); err != nil {
 		fail(w, 400, err.Error())
 		return
@@ -207,11 +279,21 @@ func (a *App) handleSiteUpdate(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error())
 		return
 	}
+	if err := a.checkDefaultServer(s); err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	if r.URL.Query().Get("check") == "1" {
+		a.checkSite(w, r, old, s)
+		return
+	}
 	if err := a.prepareRoot(s.Root, s.PHPVersion); err != nil {
 		fail(w, 500, err.Error())
 		return
 	}
-	if _, err := a.applySite(a.nginxNote(r, "сайт "+s.Domain, false), s); err != nil {
+	// при переименовании старый файл удаляется следом, поэтому окна подтверждения нет
+	if _, err := a.applySite(a.siteNote(r, "сайт "+s.Domain, old, old.Domain == s.Domain), s); err != nil {
+		_ = a.Nginx.RestoreAuth(old)
 		fail(w, 400, err.Error())
 		return
 	}
@@ -227,7 +309,7 @@ func (a *App) handleSiteUpdate(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	a.audit(r, "site.update", s.Domain)
-	writeJSON(w, 200, s)
+	writeJSON(w, 200, map[string]any{"site": publicSite(s), "pending": a.Nginx.PendingChange() != nil})
 }
 
 func (a *App) handleSiteDelete(w http.ResponseWriter, r *http.Request) {
@@ -302,7 +384,7 @@ func (a *App) handleSiteConfigGet(w http.ResponseWriter, r *http.Request) {
 	if s.PHPVersion != "" {
 		sock = a.PHP.Socket(s.PHPVersion)
 	}
-	gen := nginx.Render(s, a.siteTLS(s), sock, a.Cfg.NginxLogDir, nginx.GateAddr(a.Cfg.Listen))
+	gen := a.Nginx.Render(s, a.siteTLS(s), sock)
 	cfg := gen
 	if s.RawConfig != "" {
 		cfg = s.RawConfig
@@ -321,6 +403,7 @@ func (a *App) handleSiteConfigPut(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in) {
 		return
 	}
+	old := s
 	s.RawConfig = strings.ReplaceAll(in.Config, "\r\n", "\n")
 	if s.RawConfig != "" && s.Protected {
 		fail(w, 400, "сайт защищён входом: ручной конфиг не поддерживает защиту — сначала отключите её")
@@ -342,7 +425,7 @@ func (a *App) handleSiteConfigPut(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true})
 		return
 	}
-	if _, err := a.applySite(a.nginxNote(r, "конфиг "+s.Domain, true), s); err != nil {
+	if _, err := a.applySite(a.siteNote(r, "конфиг "+s.Domain, old, true), s); err != nil {
 		fail(w, 400, err.Error())
 		return
 	}
@@ -399,4 +482,25 @@ func (a *App) handleNginxReload(w http.ResponseWriter, r *http.Request) {
 	}
 	a.audit(r, "nginx.reload", "")
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// checkSite проверяет настройки из формы, ничего не сохраняя, и показывает будущий конфиг.
+func (a *App) checkSite(w http.ResponseWriter, r *http.Request, old, s store.Site) {
+	sock := ""
+	if s.PHPVersion != "" {
+		sock = a.PHP.Socket(s.PHPVersion)
+	}
+	next := s.RawConfig
+	if next == "" {
+		next = a.Nginx.Render(s, a.siteTLS(s), sock)
+	}
+	prev := old.RawConfig
+	if prev == "" {
+		prev = a.Nginx.Render(old, a.siteTLS(old), a.PHP.Socket(old.PHPVersion))
+	}
+	res := map[string]any{"ok": true, "config": next, "diff": nginx.Diff(prev, next)}
+	if _, err := a.Nginx.Check(r.Context(), s, a.siteTLS(s), sock); err != nil {
+		res["ok"], res["error"] = false, err.Error()
+	}
+	writeJSON(w, 200, res)
 }

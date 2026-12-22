@@ -280,7 +280,7 @@ func (m *Manager) commit(ctx context.Context, changes []change, checkOnly bool) 
 		return live, fmt.Errorf("изменения применены, но не записаны в историю: %w", err)
 	}
 	if nt.confirm && previous > 0 && current != previous && risky(before, changes) {
-		if err := m.startPending(Pending{Previous: previous, Current: current, Deadline: time.Now().Add(ConfirmFor), What: nt.what}); err != nil {
+		if err := m.startPending(Pending{Previous: previous, Current: current, Deadline: time.Now().Add(ConfirmFor), What: nt.what, Undo: nt.undo}); err != nil {
 			return live, err
 		}
 	}

@@ -53,6 +53,44 @@ type Site struct {
 	CMS        string      `json:"cms,omitempty"`
 	Protected  bool        `json:"protected"` // доступ только после входа (общие аккаунты SiteUsers)
 	Created    time.Time   `json:"created"`
+	Options    SiteOptions `json:"options"`
+}
+
+// SiteOptions — расширенные настройки домена; пустое значение ничего не добавляет в конфиг.
+type SiteOptions struct {
+	IPv6             bool       `json:"ipv6,omitempty"`
+	DefaultServer    bool       `json:"default_server,omitempty"`
+	CanonicalHost    bool       `json:"canonical_host,omitempty"` // алиасы перенаправлять на основной домен
+	Maintenance      bool       `json:"maintenance,omitempty"`
+	MaintenanceAllow []string   `json:"maintenance_allow,omitempty"`
+	HSTS             int        `json:"hsts,omitempty"` // max-age в секундах
+	HSTSSubdomains   bool       `json:"hsts_subdomains,omitempty"`
+	TryFiles         string     `json:"try_files,omitempty"` // "", static, spa, front
+	Index            []string   `json:"index,omitempty"`
+	Autoindex        bool       `json:"autoindex,omitempty"`
+	Page404          string     `json:"page_404,omitempty"`
+	Page50x          string     `json:"page_50x,omitempty"`
+	Allow            []string   `json:"allow,omitempty"`
+	Deny             []string   `json:"deny,omitempty"`
+	AuthUsers        []AuthUser `json:"auth_users,omitempty"`
+	RateLimit        int        `json:"rate_limit,omitempty"` // запросов в секунду с одного IP
+	RateBurst        int        `json:"rate_burst,omitempty"`
+	ConnLimit        int        `json:"conn_limit,omitempty"`
+	SecurityHeaders  bool       `json:"security_headers,omitempty"`
+	Headers          []Header   `json:"headers,omitempty"`
+	CORSOrigins      []string   `json:"cors_origins,omitempty"`
+}
+
+// AuthUser — пользователь входа по паролю; Password приходит из формы и не хранится.
+type AuthUser struct {
+	Name     string `json:"name"`
+	Password string `json:"password,omitempty"`
+	Hash     string `json:"hash,omitempty"`
+}
+
+type Header struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
 }
 
 type CertMeta struct {

@@ -151,7 +151,7 @@ function jobModal(jobId, title, onDone) {
 // Рискованное изменение nginx (порты, TLS, доступ) откатывается, если его не подтвердить.
 let pendingShown = false;
 async function checkPending() {
-  if (pendingShown || !ME || ME.user.role !== 'admin') return;
+  if (pendingShown || !ME || ME.user.role === 'viewer') return;
   let r;
   try { r = await api('GET', '/nginx/pending'); } catch (e) { return; }
   if (!r.pending || pendingShown) return;
@@ -477,6 +477,51 @@ async function pageSites(main) {
   await load();
 }
 
+// Поля расширенных настроек домена. Возвращает вкладки формы и функцию, собирающую значения.
+function siteOptions(o) {
+  const area = (v, ph) => { const t = h('textarea', { class: 'code tiny', placeholder: ph, spellcheck: 'false' }); t.value = (v || []).join('\n'); return t; };
+  const lines = t => t.value.split(/[\s,]+/).filter(Boolean);
+  const num = (v, ph) => h('input', { type: 'number', min: 0, value: v || '', placeholder: ph });
+  const ipv6 = check('Слушать и по IPv6', o.ipv6), def = check('Сервер по умолчанию (отвечает на неизвестные домены и IP)', o.default_server);
+  const canon = check('Алиасы перенаправлять на основной домен (301)', o.canonical_host);
+  const maint = check('Режим обслуживания (посетители получают 503)', o.maintenance), maintAllow = area(o.maintenance_allow, '192.168.1.10 — кому сайт доступен как обычно');
+  const hsts = h('select', {}, [[0, 'выключен'], [300, '5 минут (проверка)'], [604800, '1 неделя'], [31536000, '1 год'], ...(o.hsts && ![300, 604800, 31536000].includes(o.hsts) ? [[o.hsts, o.hsts + ' с']] : [])].map(([v, l]) => h('option', { value: v, selected: v === (o.hsts || 0) }, l)));
+  const hstsSub = check('HSTS и для поддоменов', o.hsts_subdomains);
+  const tryf = h('select', {}, [['', 'обычный (с PHP — фронт-контроллер)'], ['static', 'статика: нет файла — 404'], ['spa', 'SPA: всё на /index.html'], ['front', 'фронт-контроллер: всё на /index.php']].map(([v, l]) => h('option', { value: v, selected: v === (o.try_files || '') }, l)));
+  const index = h('input', { value: (o.index || []).join(' '), placeholder: 'index.php index.html index.htm' });
+  const autoindex = check('Показывать список файлов в каталогах без индекса', o.autoindex);
+  const p404 = h('input', { value: o.page_404 || '', placeholder: '/404.html' }), p50 = h('input', { value: o.page_50x || '', placeholder: '/50x.html' });
+  const allow = area(o.allow, 'пусто — доступ всем\n10.0.0.0/8'), deny = area(o.deny, '203.0.113.5');
+  const users = JSON.parse(JSON.stringify(o.auth_users || [])), uBox = h('div');
+  const drawU = () => uBox.replaceChildren(...users.map((u, i) => h('div', { class: 'row gap-b auth-user' },
+    h('input', { value: u.name, class: 'w-m', placeholder: 'имя', autocomplete: 'off', oninput: e => u.name = e.target.value.trim() }),
+    h('input', { type: 'password', class: 'grow', autocomplete: 'new-password', placeholder: u.saved === false ? 'пароль (от 8 символов)' : 'пусто — не менять', oninput: e => u.password = e.target.value }),
+    h('button', { class: 'sm danger', onclick: () => { users.splice(i, 1); drawU(); } }, '✕'))));
+  drawU();
+  const rate = num(o.rate_limit, 'без лимита'), burst = num(o.rate_burst, 'вдвое больше лимита'), conn = num(o.conn_limit, 'без лимита');
+  const sec = check('Защитные заголовки (nosniff, X-Frame-Options, Referrer-Policy)', o.security_headers);
+  const headers = JSON.parse(JSON.stringify(o.headers || [])), hBox = h('div');
+  const drawH = () => hBox.replaceChildren(...headers.map((x, i) => h('div', { class: 'row gap-b' },
+    h('input', { value: x.name, class: 'w-m', placeholder: 'X-Name', oninput: e => x.name = e.target.value }),
+    h('input', { value: x.value, class: 'grow', placeholder: 'значение', oninput: e => x.value = e.target.value }),
+    h('button', { class: 'sm danger', onclick: () => { headers.splice(i, 1); drawH(); } }, '✕'))));
+  drawH();
+  const cors = area(o.cors_origins, 'https://app.example.com или *');
+  return {
+    main: h('div', {}, ipv6.el, def.el, canon.el, maint.el, field('Адреса без режима обслуживания', maintAllow)),
+    secure: h('div', {}, field('HSTS', hsts, 'Браузер запомнит, что сайт доступен только по HTTPS, на весь срок. Отменить это на стороне посетителя нельзя.'), hstsSub.el),
+    files: h('div', {}, field('Обработка адресов (try_files)', tryf), field('Индексные файлы', index), autoindex.el, field('Страница 404', p404, 'Путь внутри сайта'), field('Страница ошибок 500/502/504', p50)),
+    access: h('div', {}, field('Разрешить только этим адресам', allow), field('Запретить адресам', deny),
+      h('h3', {}, 'Вход по паролю (Basic Auth)'), uBox, h('button', { class: 'sm', onclick: () => { users.push({ name: '', saved: false }); drawU(); } }, '+ пользователь'),
+      h('h3', {}, 'Лимиты с одного IP'), field('Запросов в секунду', rate), field('Всплеск запросов', burst), field('Одновременных соединений', conn)),
+    headers: h('div', {}, sec.el, h('h3', {}, 'Свои заголовки'), hBox, h('button', { class: 'sm', onclick: () => { headers.push({ name: '', value: '' }); drawH(); } }, '+ заголовок'), field('CORS: каким сайтам разрешены запросы', cors)),
+    values: () => ({ ipv6: ipv6.get(), default_server: def.get(), canonical_host: canon.get(), maintenance: maint.get(), maintenance_allow: lines(maintAllow),
+      hsts: +hsts.value, hsts_subdomains: hstsSub.get(), try_files: tryf.value, index: lines(index), autoindex: autoindex.get(), page_404: p404.value.trim(), page_50x: p50.value.trim(),
+      allow: lines(allow), deny: lines(deny), auth_users: users.map(u => ({ name: u.name, password: u.password || '' })), rate_limit: +rate.value || 0, rate_burst: +burst.value || 0, conn_limit: +conn.value || 0,
+      security_headers: sec.get(), headers, cors_origins: lines(cors) }),
+  };
+}
+
 async function siteForm(s, done, startTab) {
   const isNew = !s;
   s = s || { domain: '', aliases: [], root: '', php_version: '', force_https: false, cert_id: '', proxies: [], redirects: [], cache: true, max_body: '64m' };
@@ -517,30 +562,43 @@ async function siteForm(s, done, startTab) {
     ['Доступ только из локальной сети', 'allow 10.0.0.0/8;\nallow 192.168.0.0/16;\nallow 127.0.0.1;\ndeny all;'],
     ['Таймауты для долгих запросов', 'proxy_read_timeout 300s;\nfastcgi_read_timeout 300s;\nsend_timeout 300s;'],
   ];
+  const opt = siteOptions(s.options || {});
   const panes = {
+    files: opt.files, access: opt.access, headers: opt.headers,
     nginx: h('div', {}, h('p', { class: 'muted small' }, 'Директивы вставляются в server-блок сайта (и в HTTP-, и в HTTPS-вариант), остальные настройки сохраняются. Перед применением выполняется nginx -t; при ошибке ничего не меняется.'),
       h('div', { class: 'row gap-b' }, SNIPPETS.map(([l, t]) => h('button', { class: 'sm', title: 'Добавить в конец', onclick: () => { extra.value = (extra.value.trim() ? extra.value.replace(/\s*$/, '\n\n') : '') + t + '\n'; extra.focus(); } }, '+ ' + l))),
       extra, h('div', { class: 'row gap-t' }, h('button', { class: 'sm', onclick: () => { if (s.id) siteConfig(s, done); else toast('Сначала сохраните сайт', true); }, title: 'Полный конфиг файлом' }, 'Открыть полный конфиг…'))),
     main: h('div', {}, field('Домен', domain), field('Алиасы', aliases), field('Корневая директория', root),
-      field('Версия PHP', phpSel, 'Показаны установленные версии. Другие — в разделе «PHP».'), field('Максимальный размер запроса', maxBody), cache.el),
-    secure: h('div', {}, field('Сертификат', certSel, 'Выпускаются в разделе «SSL».'), force.el, prot.el, protNote),
+      field('Версия PHP', phpSel, 'Показаны установленные версии. Другие — в разделе «PHP».'), field('Максимальный размер запроса', maxBody), cache.el, opt.main),
+    secure: h('div', {}, field('Сертификат', certSel, 'Выпускаются в разделе «SSL».'), force.el, opt.secure, prot.el, protNote),
     routes: h('div', {}, h('h3', {}, 'Reverse proxy'), pBox, h('button', { class: 'sm', onclick: () => { proxies.push({ path: '/', upstreams: [], websocket: false, balance: 'round_robin' }); drawP(); } }, '+ правило прокси'),
       h('h3', {}, 'Редиректы'), rBox, h('button', { class: 'sm', onclick: () => { redirects.push({ from: '', to: '', code: 301 }); drawR(); } }, '+ редирект')),
   };
   const tabs = h('div'), body = h('div', { class: 'tab-body' });
   const show = k => {
-    tabs.replaceChildren(segmented([['main', 'Основное'], ['secure', 'HTTPS и доступ'], ['routes', 'Прокси и редиректы', proxies.length + redirects.length], ['nginx', 'Nginx', extra.value.trim() ? '•' : '']], k, show));
+    tabs.replaceChildren(segmented([['main', 'Основное'], ['secure', 'HTTPS'], ['files', 'Файлы'], ['access', 'Доступ'], ['headers', 'Заголовки'], ['routes', 'Прокси и редиректы', proxies.length + redirects.length], ['nginx', 'Nginx', extra.value.trim() ? '•' : '']], k, show));
     body.replaceChildren(panes[k]);
   };
   show(startTab || 'main');
+  const collect = () => ({ ...s, domain: domain.value, aliases: aliases.value.split(',').map(x => x.trim()).filter(Boolean), root: root.value.trim(), php_version: phpSel.value, cert_id: certSel.value, force_https: force.get(), cache: cache.get(), protected: prot.get(), max_body: maxBody.value, proxies, redirects, extra: extra.value, options: opt.values() });
+  const preview = h('div');
+  const checkBtn = isNew ? null : h('div', { class: 'gap-t' }, h('button', { class: 'sm', onclick: guard(async () => {
+    preview.replaceChildren(h('p', { class: 'muted small' }, 'Проверяю…'));
+    try {
+      const r = await api('PUT', '/sites/' + s.id + '?check=1', collect());
+      preview.replaceChildren(h('pre', { class: 'log ' + (r.ok ? 'okbox' : 'errbox') }, r.ok ? 'nginx -t: конфигурация корректна, ничего не сохранено' : r.error),
+        r.diff.length ? diffLines(r.diff) : h('p', { class: 'muted small' }, 'Конфиг сайта не изменится.'));
+    } catch (e) { preview.replaceChildren(h('pre', { class: 'log errbox' }, e.message)); }
+  }) }, 'Проверить и показать изменения'), preview);
   modal(isNew ? 'Новый сайт' : 'Сайт ' + s.domain, h('div', {},
-    s.raw_config ? h('div', { class: 'banner' }, 'У сайта ручной конфиг nginx: настройки из этой формы не изменят его. Вернуть генерируемый можно через «Конфиг».') : null, tabs, body),
+    s.raw_config ? h('div', { class: 'banner' }, 'У сайта ручной конфиг nginx: настройки из этой формы не изменят его. Вернуть генерируемый можно через «Конфиг».') : null, tabs, body, checkBtn),
     [{ label: 'Отмена' }, {
       label: 'Сохранить', primary: true, onclick: async () => {
-        const data = { ...s, domain: domain.value, aliases: aliases.value.split(',').map(x => x.trim()).filter(Boolean), root: root.value.trim(), php_version: phpSel.value, cert_id: certSel.value, force_https: force.get(), cache: cache.get(), protected: prot.get(), max_body: maxBody.value, proxies, redirects, extra: extra.value };
+        const data = collect();
         await (isNew ? api('POST', '/sites', data) : api('PUT', '/sites/' + s.id, data));
         toast('Сайт сохранён');
         if (done) done();
+        checkPending();
       }
     }], true);
 }

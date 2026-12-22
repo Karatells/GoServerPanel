@@ -269,3 +269,4 @@ details.section[open] summary { margin-bottom: 6px; }
 .origin.new { color: var(--accent); font-weight: 600; }
 .actions-bar { align-items: center; margin-top: 10px; }
 p.warn { color: var(--warn); }
+textarea.code.tiny { min-height: 64px; height: 64px; }

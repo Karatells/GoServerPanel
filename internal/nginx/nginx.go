@@ -37,7 +37,8 @@ type Manager struct {
 	PidFile    string        // по умолчанию /run/nginx.pid
 	ReloadWait time.Duration // сколько ждать новых рабочих процессов
 
-	HistoryDir string // каталог истории версий; пусто — не вести
+	HistoryDir string       // каталог истории версий; пусто — не вести
+	OnRevert   func([]byte) // возвращает настройки панели после отката
 
 	mu    sync.Mutex  // очередь изменений конфигурации
 	timer *time.Timer // автооткат неподтверждённого изменения
@@ -132,6 +133,9 @@ func Validate(s *store.Site, wwwRoot string) error {
 			return fmt.Errorf("код редиректа должен быть 301/302/307/308")
 		}
 	}
+	if err := validateOptions(s); err != nil {
+		return err
+	}
 	s.Extra = strings.TrimSpace(strings.ReplaceAll(s.Extra, "\r\n", "\n"))
 	if err := validateExtra(s.Extra); err != nil {
 		return err
@@ -206,6 +210,15 @@ func upstreamName(domain string, i int) string {
 
 // Render генерирует конфигурацию сайта.
 func Render(s store.Site, tls *TLS, phpSock, logDir, gate string) string {
+	return render(s, tls, phpSock, logDir, gate, "/etc/nginx/gsp-auth/"+s.Domain+".htpasswd")
+}
+
+// Render генерирует конфиг так же, как он будет записан этим менеджером.
+func (m *Manager) Render(s store.Site, tls *TLS, phpSock string) string {
+	return render(s, tls, phpSock, m.Cfg.NginxLogDir, GateAddr(m.Cfg.Listen), m.authPath(s.Domain))
+}
+
+func render(s store.Site, tls *TLS, phpSock, logDir, gate, authFile string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Managed by GoServerPanel (site %s). Ручные правки будут перезаписаны.\n", s.ID)
 
@@ -224,16 +237,27 @@ func Render(s store.Site, tls *TLS, phpSock, logDir, gate string) string {
 		b.WriteString("}\n\n")
 	}
 
-	names := strings.Join(append([]string{s.Domain}, s.Aliases...), " ")
-	body := func() string {
+	b.WriteString(httpLevel(s))
+
+	served := append([]string{s.Domain}, s.Aliases...)
+	if s.Options.CanonicalHost && len(s.Aliases) > 0 {
+		served = served[:1]
+	}
+	names := strings.Join(served, " ")
+	body := func(https bool) string {
 		var l strings.Builder
 		fmt.Fprintf(&l, "    server_name %s;\n", names)
 		fmt.Fprintf(&l, "    client_max_body_size %s;\n", s.MaxBody)
 		fmt.Fprintf(&l, "    access_log %s/%s.access.log;\n", logDir, s.Domain)
 		fmt.Fprintf(&l, "    error_log %s/%s.error.log;\n", logDir, s.Domain)
 		if s.Root != "" {
-			fmt.Fprintf(&l, "    root %s;\n    index index.php index.html index.htm;\n", s.Root)
+			index := "index.php index.html index.htm"
+			if len(s.Options.Index) > 0 {
+				index = strings.Join(s.Options.Index, " ")
+			}
+			fmt.Fprintf(&l, "    root %s;\n    index %s;\n", s.Root, index)
 		}
+		l.WriteString(serverOptions(s, https, authFile))
 		if s.Extra != "" {
 			l.WriteString("\n    # свои директивы\n")
 			for _, line := range strings.Split(s.Extra, "\n") {
@@ -278,17 +302,13 @@ func Render(s store.Site, tls *TLS, phpSock, logDir, gate string) string {
 			l.WriteString("\n    location ~ /\\.(?!well-known) {\n        deny all;\n    }\n")
 			if s.Cache {
 				l.WriteString("\n    location ~* \\.(?:css|js|jpe?g|gif|png|svg|ico|webp|woff2?|ttf|eot)$ {\n        expires 30d;\n        access_log off;\n        add_header Cache-Control \"public\";\n")
-				for _, h := range serverHeaders(s.Extra) {
+				for _, h := range append(headerLines(s, https), serverHeaders(s.Extra)...) {
 					l.WriteString("        " + h + "\n")
 				}
 				l.WriteString("    }\n")
 			}
 			if !rootProxied {
-				if s.PHPVersion != "" {
-					l.WriteString("\n    location / {\n        try_files $uri $uri/ /index.php?$args;\n    }\n")
-				} else {
-					l.WriteString("\n    location / {\n        try_files $uri $uri/ =404;\n    }\n")
-				}
+				l.WriteString(rootLocation(s))
 			}
 			if s.PHPVersion != "" {
 				fmt.Fprintf(&l, "\n    location ~ \\.php$ {\n        try_files $uri =404;\n        include fastcgi_params;\n        fastcgi_split_path_info ^(.+\\.php)(/.+)$;\n        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;\n        fastcgi_param PATH_INFO $fastcgi_path_info;\n        fastcgi_pass unix:%s;\n    }\n", phpSock)
@@ -297,13 +317,28 @@ func Render(s store.Site, tls *TLS, phpSock, logDir, gate string) string {
 		return l.String()
 	}
 
+	extra := ""
+	if s.Options.CanonicalHost && len(s.Aliases) > 0 {
+		extra = strings.Join(s.Aliases, " ")
+	}
 	if tls != nil && s.ForceHTTPS {
-		fmt.Fprintf(&b, "server {\n    listen 80;\n    server_name %s;\n    return 301 https://$host$request_uri;\n}\n\n", names)
+		fmt.Fprintf(&b, "server {\n%s    server_name %s;\n    return 301 https://$host$request_uri;\n}\n\n", listenLines(s, false), strings.Join(append([]string{s.Domain}, s.Aliases...), " "))
 	} else {
-		fmt.Fprintf(&b, "server {\n    listen 80;\n%s}\n\n", body())
+		fmt.Fprintf(&b, "server {\n%s%s}\n\n", listenLines(s, false), body(false))
+		if extra != "" {
+			plain := s
+			plain.Options.DefaultServer = false
+			fmt.Fprintf(&b, "server {\n%s    server_name %s;\n    return 301 $scheme://%s$request_uri;\n}\n\n", listenLines(plain, false), extra, s.Domain)
+		}
 	}
 	if tls != nil {
-		fmt.Fprintf(&b, "server {\n    listen 443 ssl http2;\n    ssl_certificate %s;\n    ssl_certificate_key %s;\n    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_prefer_server_ciphers off;\n%s}\n", tls.Cert, tls.Key, body())
+		ssl := fmt.Sprintf("    ssl_certificate %s;\n    ssl_certificate_key %s;\n    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_prefer_server_ciphers off;\n", tls.Cert, tls.Key)
+		fmt.Fprintf(&b, "server {\n%s%s%s}\n", listenLines(s, true), ssl, body(true))
+		if extra != "" {
+			plain := s
+			plain.Options.DefaultServer = false
+			fmt.Fprintf(&b, "\nserver {\n%s%s    server_name %s;\n    return 301 https://%s$request_uri;\n}\n", listenLines(plain, true), ssl, extra, s.Domain)
+		}
 	}
 	return b.String()
 }
@@ -346,7 +381,7 @@ func (m *Manager) Check(ctx context.Context, s store.Site, tls *TLS, phpSock str
 func (m *Manager) apply(ctx context.Context, s store.Site, tls *TLS, phpSock string, checkOnly bool) (string, error) {
 	rendered := s.RawConfig
 	if rendered == "" {
-		rendered = Render(s, tls, phpSock, m.Cfg.NginxLogDir, GateAddr(m.Cfg.Listen))
+		rendered = m.Render(s, tls, phpSock)
 	}
 	cp := m.confPath(s.Domain)
 	link := change{path: m.linkPath(s.Domain), link: cp}
@@ -355,6 +390,14 @@ func (m *Manager) apply(ctx context.Context, s store.Site, tls *TLS, phpSock str
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !checkOnly {
+		if p := m.PendingChange(); p != nil {
+			return rendered, fmt.Errorf("сначала подтвердите или отмените предыдущее изменение («%s»)", p.What)
+		}
+		if err := m.writeAuth(s); err != nil {
+			return rendered, fmt.Errorf("файл паролей: %w", err)
+		}
+	}
 	_, err := m.commit(ctx, []change{{path: cp, data: []byte(rendered), mode: 0o644}, link}, checkOnly)
 	return rendered, err
 }
@@ -367,6 +410,9 @@ func (m *Manager) Remove(ctx context.Context, domain string) error {
 		{path: m.linkPath(domain), delete: true},
 		{path: m.confPath(domain), delete: true},
 	}, false)
+	if err == nil {
+		_ = os.Remove(m.authPath(domain))
+	}
 	return err
 }
 

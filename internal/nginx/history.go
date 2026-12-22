@@ -49,6 +49,8 @@ type Pending struct {
 	Current  int       `json:"current"`
 	Deadline time.Time `json:"deadline"`
 	What     string    `json:"what"`
+
+	Undo []byte `json:"undo,omitempty"` // что вернуть в панели вместе с файлами
 }
 
 type noteKey struct{}
@@ -56,11 +58,19 @@ type noteKey struct{}
 type note struct {
 	who, what string
 	confirm   bool
+	undo      []byte
 }
 
 // WithNote подписывает изменение для истории; confirm — ждать подтверждения, если правка рискованная.
 func WithNote(ctx context.Context, who, what string, confirm bool) context.Context {
-	return context.WithValue(ctx, noteKey{}, note{who, what, confirm})
+	return context.WithValue(ctx, noteKey{}, note{who: who, what: what, confirm: confirm})
+}
+
+// WithUndo прикладывает данные, которые получит OnRevert, если изменение не подтвердят.
+func WithUndo(ctx context.Context, undo []byte) context.Context {
+	n, _ := ctx.Value(noteKey{}).(note)
+	n.undo = undo
+	return context.WithValue(ctx, noteKey{}, n)
 }
 
 func noteFrom(ctx context.Context) note {
@@ -89,7 +99,7 @@ func (m *Manager) readTree() (tree, error) {
 				return err
 			}
 			// резервные копии и закрытые ключи в историю не попадают
-			if d.IsDir() || strings.HasSuffix(path, ".gsp-bak") || strings.HasSuffix(path, ".key") || strings.HasPrefix(d.Name(), ".gsp-tmp-") {
+			if d.IsDir() || strings.HasSuffix(path, ".gsp-bak") || strings.HasSuffix(path, ".key") || strings.HasSuffix(path, ".htpasswd") || strings.HasPrefix(d.Name(), ".gsp-tmp-") {
 				return nil
 			}
 			if d.Type()&fs.ModeSymlink != 0 {
@@ -400,6 +410,14 @@ func (m *Manager) pendingPath() string { return filepath.Join(m.HistoryDir, "pen
 
 // PendingChange возвращает ожидающее подтверждения изменение или nil.
 func (m *Manager) PendingChange() *Pending {
+	p := m.loadPending()
+	if p != nil {
+		p.Undo = nil // внутренние данные (в том числе хеши паролей) наружу не отдаются
+	}
+	return p
+}
+
+func (m *Manager) loadPending() *Pending {
 	if m.HistoryDir == "" {
 		return nil
 	}
@@ -462,7 +480,7 @@ func (m *Manager) Confirm() error {
 func (m *Manager) Revert(ctx context.Context, why string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	p := m.PendingChange()
+	p := m.loadPending()
 	if p == nil {
 		return nil
 	}
@@ -474,6 +492,11 @@ func (m *Manager) Revert(ctx context.Context, why string) error {
 		m.timer.Stop()
 	}
 	_ = os.Remove(m.pendingPath())
-	_, err = m.commit(WithNote(ctx, "—", "откат: "+why, false), ch, false)
-	return err
+	if _, err = m.commit(WithNote(ctx, "—", "откат: "+why, false), ch, false); err != nil {
+		return err
+	}
+	if len(p.Undo) > 0 && m.OnRevert != nil {
+		m.OnRevert(p.Undo)
+	}
+	return nil
 }

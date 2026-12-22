@@ -97,6 +97,7 @@ func New(cfg *config.Config, st *store.Store, ui fs.FS) (*App, error) {
 		}
 		a.cidrs = append(a.cidrs, n)
 	}
+	a.Nginx.OnRevert = a.undoSite
 	return a, nil
 }
 
@@ -375,9 +376,9 @@ func (a *App) Handler() http.Handler {
 	r("GET /api/nginx/history", lvlAdmin, a.handleNginxHistory)
 	r("GET /api/nginx/history/{id}/diff", lvlAdmin, a.handleNginxDiff)
 	r("POST /api/nginx/history/{id}/restore", lvlAdmin, a.handleNginxRestore)
-	r("GET /api/nginx/pending", lvlAdmin, a.handleNginxPending)
-	r("POST /api/nginx/pending/confirm", lvlAdmin, a.handleNginxConfirm)
-	r("POST /api/nginx/pending/revert", lvlAdmin, a.handleNginxRevert)
+	r("GET /api/nginx/pending", lvlWrite, a.handleNginxPending)
+	r("POST /api/nginx/pending/confirm", lvlWrite, a.handleNginxConfirm)
+	r("POST /api/nginx/pending/revert", lvlWrite, a.handleNginxRevert)
 
 	r("GET /api/processes", lvlAdmin, a.handleProcesses)
 	r("POST /api/processes/signal", lvlAdmin, a.handleProcSignal)
