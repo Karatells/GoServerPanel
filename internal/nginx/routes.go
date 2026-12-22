@@ -42,6 +42,14 @@ func validateProxy(p *store.ProxyRule) error {
 			return fmt.Errorf("таймауты прокси: от 0 до 86400 секунд")
 		}
 	}
+	if p.CacheZone != "" {
+		if p.CacheValid == "" {
+			p.CacheValid = "10m"
+		}
+		if !objNameRe.MatchString(p.CacheZone) || !durRe.MatchString(p.CacheValid) || p.WebSocket {
+			return fmt.Errorf("кэш прокси: имя зоны, срок вида 10m; с WebSocket не совмещается")
+		}
+	}
 	if p.Keepalive < 0 || p.Keepalive > 1024 {
 		return fmt.Errorf("keepalive: от 0 до 1024")
 	}
@@ -305,6 +313,14 @@ func renderProxy(b *strings.Builder, p store.ProxyRule, group string) {
 	}
 	if p.SendTimeout > 0 {
 		line("proxy_send_timeout %ds;", p.SendTimeout)
+	}
+	if p.CacheZone != "" {
+		line("proxy_cache %s;", p.CacheZone)
+		line(`proxy_cache_key "$scheme$request_method$host$request_uri";`)
+		line("proxy_cache_valid 200 301 302 %s;", p.CacheValid)
+		line("proxy_cache_bypass $http_authorization;")
+		line("proxy_no_cache $http_authorization;")
+		line("proxy_cache_use_stale error timeout updating;")
 	}
 	if p.NoBuffering {
 		line("proxy_buffering off;")

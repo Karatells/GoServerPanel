@@ -36,6 +36,8 @@ type ProxyRule struct {
 	StripPrefix    bool     `json:"strip_prefix,omitempty"` // убирать Path из адреса запроса к upstream
 	VerifyTLS      bool     `json:"verify_tls,omitempty"`
 	Headers        []Header `json:"headers,omitempty"`
+	CacheZone      string   `json:"cache_zone,omitempty"`
+	CacheValid     string   `json:"cache_valid,omitempty"`
 }
 
 // Location — свой маршрут сайта.
@@ -105,6 +107,7 @@ type SiteOptions struct {
 	Pool             PHPPool    `json:"php_pool"`
 	AccessLog        string     `json:"access_log,omitempty"` // "" — combined, off, json
 	LogBuffer        bool       `json:"log_buffer,omitempty"`
+	Cache            SiteCache  `json:"fcgi_cache"`
 	Locations        []Location `json:"locations,omitempty"`
 }
 
@@ -158,12 +161,13 @@ type SiteUser struct {
 }
 
 type Data struct {
-	JWTSecret string     `json:"jwt_secret"`
-	Users     []User     `json:"users"`
-	SiteUsers []SiteUser `json:"site_users"`
-	Sites     []Site     `json:"sites"`
-	Certs     []CertMeta `json:"certs"`
-	Audit     []Audit    `json:"audit"`
+	Nginx     NginxGlobal `json:"nginx_global"`
+	JWTSecret string      `json:"jwt_secret"`
+	Users     []User      `json:"users"`
+	SiteUsers []SiteUser  `json:"site_users"`
+	Sites     []Site      `json:"sites"`
+	Certs     []CertMeta  `json:"certs"`
+	Audit     []Audit     `json:"audit"`
 	// Revoked — отозванные токены (jti → exp): выход действует и после перезапуска.
 	Revoked map[string]int64 `json:"revoked,omitempty"`
 }
@@ -348,4 +352,86 @@ func (s *Store) save() error {
 	}
 	s.seen, _ = os.Stat(s.path)
 	return nil
+}
+
+// SiteCache — FastCGI-кэш ответов PHP.
+type SiteCache struct {
+	Zone        string   `json:"zone,omitempty"` // пусто — выключен
+	Valid       string   `json:"valid,omitempty"`
+	SkipCookies []string `json:"skip_cookies,omitempty"`
+	SkipPaths   []string `json:"skip_paths,omitempty"`
+}
+
+// NginxGlobal — общие объекты nginx уровня http и stream, которыми управляет панель.
+type NginxGlobal struct {
+	Upstreams  []Upstream  `json:"upstreams"`
+	Zones      []LimitZone `json:"zones"`
+	Caches     []CacheZone `json:"caches"`
+	Maps       []VarMap    `json:"maps"`
+	LogFormats []LogFormat `json:"log_formats"`
+	RealIP     RealIP      `json:"real_ip"`
+	CatchAll   CatchAll    `json:"catch_all"`
+	Streams    []Stream    `json:"streams"`
+}
+
+type Upstream struct {
+	Name      string   `json:"name"`
+	Servers   []string `json:"servers"` // «host:port weight=2 backup»
+	Balance   string   `json:"balance"`
+	Keepalive int      `json:"keepalive"`
+}
+
+type LimitZone struct {
+	Name string `json:"name"`
+	Kind string `json:"kind"` // req или conn
+	Key  string `json:"key"`
+	Size string `json:"size"`
+	Rate string `json:"rate"` // только req: 10r/s
+}
+
+type CacheZone struct {
+	Name     string `json:"name"`
+	Kind     string `json:"kind"` // fastcgi или proxy
+	Keys     string `json:"keys"` // память под ключи
+	MaxSize  string `json:"max_size"`
+	Inactive string `json:"inactive"`
+}
+
+type MapEntry struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+type VarMap struct {
+	Name    string     `json:"name"`   // новая переменная без $
+	Source  string     `json:"source"` // переменная-источник (для geo — пусто или $remote_addr)
+	Geo     bool       `json:"geo"`
+	Default string     `json:"default"`
+	Entries []MapEntry `json:"entries"`
+}
+
+type LogFormat struct {
+	Name   string   `json:"name"`
+	JSON   bool     `json:"json"`
+	Fields []string `json:"fields"` // переменные без $
+}
+
+type RealIP struct {
+	From      []string `json:"from"`
+	Header    string   `json:"header"`
+	Recursive bool     `json:"recursive"`
+}
+
+type CatchAll struct {
+	Action         string `json:"action"` // "" — не управлять, 444 или 404
+	DisableDefault bool   `json:"disable_default"`
+}
+
+type Stream struct {
+	Name    string   `json:"name"`
+	Listen  int      `json:"listen"`
+	UDP     bool     `json:"udp"`
+	Servers []string `json:"servers"`
+	Timeout string   `json:"timeout"`
+	Allow   []string `json:"allow"`
 }

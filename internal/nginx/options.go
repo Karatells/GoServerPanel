@@ -24,6 +24,7 @@ var (
 	originRe   = regexp.MustCompile(`^https?://[A-Za-z0-9.-]+(:\d{1,5})?$`)
 	fileNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 	siteIDRe   = regexp.MustCompile(`^[0-9a-f]{1,32}$`)
+	cookieRe   = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 	phpSizeRe  = regexp.MustCompile(`^[1-9]\d{0,5}[KMG]$`)
 )
 
@@ -141,6 +142,28 @@ func validateOptions(s *store.Site) error {
 	if (len(o.AuthUsers) > 0 || o.DefaultServer || o.Maintenance) && !siteIDRe.MatchString(s.ID) && s.ID != "" {
 		return fmt.Errorf("некорректный идентификатор сайта")
 	}
+	if c := &o.Cache; c.Zone != "" {
+		if s.PHPVersion == "" || !objNameRe.MatchString(c.Zone) {
+			return fmt.Errorf("кэш PHP требует PHP и существующую зону кэша")
+		}
+		if c.Valid == "" {
+			c.Valid = "10m"
+		}
+		if !durRe.MatchString(c.Valid) {
+			return fmt.Errorf("срок кэша вида 10m или 1h")
+		}
+		c.SkipCookies, c.SkipPaths = cleanList(c.SkipCookies), cleanList(c.SkipPaths)
+		for _, v := range c.SkipCookies {
+			if !cookieRe.MatchString(v) {
+				return fmt.Errorf("имя cookie %q: буквы, цифры, _ и -", v)
+			}
+		}
+		for _, v := range c.SkipPaths {
+			if !pathRe.MatchString(v) {
+				return fmt.Errorf("путь исключения кэша %q должен начинаться с /", v)
+			}
+		}
+	}
 	switch o.AccessLog {
 	case "", "off":
 	case "json":
@@ -148,6 +171,9 @@ func validateOptions(s *store.Site) error {
 			return fmt.Errorf("некорректный идентификатор сайта")
 		}
 	default:
+		if name, ok := strings.CutPrefix(o.AccessLog, "format:"); ok && objNameRe.MatchString(name) {
+			break
+		}
 		return fmt.Errorf("неизвестный формат журнала %q", o.AccessLog)
 	}
 	if p := &o.Pool; p.Enabled {
@@ -385,6 +411,8 @@ func accessLog(s store.Site, logDir string) string {
 	format := ""
 	if s.Options.AccessLog == "json" {
 		format = " " + optVar("json", s)
+	} else if name, ok := strings.CutPrefix(s.Options.AccessLog, "format:"); ok {
+		format = " " + name
 	}
 	if s.Options.LogBuffer {
 		if format == "" {
@@ -393,4 +421,46 @@ func accessLog(s store.Site, logDir string) string {
 		format += " buffer=32k flush=5s"
 	}
 	return v + format
+}
+
+// cacheSkip — условия, при которых ответ PHP не берётся из кэша и не кладётся в него.
+func cacheSkip(s store.Site) string {
+	c := s.Options.Cache
+	if c.Zone == "" || s.PHPVersion == "" {
+		return ""
+	}
+	var b strings.Builder
+	v := "$" + optVar("skip", s)
+	cond := func(expr string) { fmt.Fprintf(&b, "    if (%s) {\n        set %s 1;\n    }\n", expr, v) }
+	fmt.Fprintf(&b, "    set %s \"\";\n", v)
+	cond("$request_method !~ ^(GET|HEAD)$")
+	cond("$http_authorization")
+	if len(c.SkipCookies) > 0 {
+		cond(`$http_cookie ~* "(` + strings.Join(c.SkipCookies, "|") + `)"`)
+	}
+	for _, p := range c.SkipPaths {
+		cond(`$request_uri ~ "^` + regexp.QuoteMeta(p) + `"`)
+	}
+	return b.String()
+}
+
+func cacheDirectives(s store.Site, https bool) string {
+	c := s.Options.Cache
+	if c.Zone == "" {
+		return ""
+	}
+	v := "$" + optVar("skip", s)
+	var b strings.Builder
+	line := func(f string, a ...any) { fmt.Fprintf(&b, "        "+f+"\n", a...) }
+	line("fastcgi_cache %s;", c.Zone)
+	line(`fastcgi_cache_key "$scheme$request_method$host$request_uri";`)
+	line("fastcgi_cache_valid 200 301 302 %s;", c.Valid)
+	line("fastcgi_cache_bypass %s;", v)
+	line("fastcgi_no_cache %s;", v)
+	line("fastcgi_cache_use_stale error timeout updating;")
+	line("add_header X-Cache-Status $upstream_cache_status always;")
+	for _, h := range append(headerLines(s, https), serverHeaders(s.Extra)...) {
+		line("%s", h)
+	}
+	return b.String()
 }

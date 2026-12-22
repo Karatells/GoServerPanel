@@ -97,7 +97,7 @@ func New(cfg *config.Config, st *store.Store, ui fs.FS) (*App, error) {
 		}
 		a.cidrs = append(a.cidrs, n)
 	}
-	a.Nginx.OnRevert = a.undoSite
+	a.Nginx.OnRevert = a.undo
 	return a, nil
 }
 
@@ -375,6 +375,9 @@ func (a *App) Handler() http.Handler {
 
 	r("GET /api/nginx/foreign", lvlAdmin, a.handleNginxForeign)
 	r("POST /api/nginx/foreign/adopt", lvlAdmin, a.handleNginxAdopt)
+	r("GET /api/nginx/global", lvlAdmin, a.handleGlobalGet)
+	r("PUT /api/nginx/global", lvlAdmin, a.handleGlobalPut)
+	r("POST /api/nginx/cache/{name}/purge", lvlAdmin, a.handleCachePurge)
 	r("POST /api/nginx/simulate", lvlWrite, a.handleNginxSimulate)
 	r("POST /api/nginx/upstream-check", lvlWrite, a.handleUpstreamCheck)
 	r("GET /api/nginx/history", lvlAdmin, a.handleNginxHistory)

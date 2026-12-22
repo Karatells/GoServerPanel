@@ -38,6 +38,7 @@ type Manager struct {
 	ReloadWait time.Duration // сколько ждать новых рабочих процессов
 
 	HistoryDir string       // каталог истории версий; пусто — не вести
+	CacheDir   string       // каталог кэшей; по умолчанию /var/cache/nginx/gsp
 	OnRevert   func([]byte) // возвращает настройки панели после отката
 
 	mu    sync.Mutex  // очередь изменений конфигурации
@@ -265,6 +266,7 @@ func render(s store.Site, tls *TLS, phpSock, logDir, gate, authFile string) stri
 			fmt.Fprintf(&l, "    root %s;\n    index %s;\n", s.Root, index)
 		}
 		l.WriteString(serverOptions(s, https, authFile))
+		l.WriteString(cacheSkip(s))
 		if s.Extra != "" {
 			l.WriteString("\n    # свои директивы\n")
 			for _, line := range strings.Split(s.Extra, "\n") {
@@ -313,7 +315,7 @@ func render(s store.Site, tls *TLS, phpSock, logDir, gate, authFile string) stri
 				l.WriteString(rootLocation(s))
 			}
 			if s.PHPVersion != "" {
-				fmt.Fprintf(&l, "\n    location ~ \\.php$ {\n        try_files $uri =404;\n        include fastcgi_params;\n        fastcgi_split_path_info ^(.+\\.php)(/.+)$;\n        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;\n        fastcgi_param PATH_INFO $fastcgi_path_info;\n        fastcgi_pass unix:%s;\n    }\n", phpSock)
+				fmt.Fprintf(&l, "\n    location ~ \\.php$ {\n        try_files $uri =404;\n        include fastcgi_params;\n        fastcgi_split_path_info ^(.+\\.php)(/.+)$;\n        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;\n        fastcgi_param PATH_INFO $fastcgi_path_info;\n        fastcgi_pass unix:%s;\n%s    }\n", phpSock, cacheDirectives(s, https))
 			}
 		}
 		return l.String()

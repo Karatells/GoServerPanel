@@ -510,17 +510,27 @@ function siteOptions(o) {
     h('button', { class: 'sm danger', onclick: () => { headers.splice(i, 1); drawH(); } }, '✕'))));
   drawH();
   const cors = area(o.cors_origins, 'https://app.example.com или *');
-  const logFmt = h('select', {}, [['', 'обычный (combined)'], ['json', 'JSON'], ['off', 'не вести']].map(([v, l]) => h('option', { value: v, selected: v === (o.access_log || '') }, l)));
+  const logFmt = h('select', {}, [['', 'обычный (combined)'], ['json', 'JSON'], ['off', 'не вести'], ...((o.access_log || '').startsWith('format:') ? [[o.access_log, 'свой: ' + o.access_log.slice(7)]] : [])].map(([v, l]) => h('option', { value: v, selected: v === (o.access_log || '') }, l)));
   const logBuf = check('Писать журнал порциями (меньше нагрузки на диск)', o.log_buffer);
   const p = o.php_pool || {};
   const own = check('Отдельный пул PHP-FPM для этого домена', p.enabled), errs = check('Показывать ошибки PHP посетителям', p.display_errors);
   const children = num(p.max_children, '5'), memory = h('input', { value: p.memory_limit || '', placeholder: 'как в php.ini, например 256M' }),
     exec = num(p.max_execution, 'как в php.ini'), upload = h('input', { value: p.upload_max || '', placeholder: 'как в php.ini, например 64M' });
+  const fc = o.fcgi_cache || {};
+  const zoneSel = h('select', { 'aria-label': 'Кэш PHP' }, h('option', { value: '' }, 'выключен'), fc.zone ? h('option', { value: fc.zone, selected: true }, fc.zone) : null);
+  const zoneValid = h('input', { value: fc.valid || '', placeholder: '10m' });
+  const skipCookies = area(fc.skip_cookies, 'wordpress_logged_in\nPHPSESSID'), skipPaths = area(fc.skip_paths, '/admin\n/cart');
+  const logSel = () => logFmt;
+  api('GET', '/nginx/global').then(r => {
+    for (const c of r.config.caches || []) if (c.kind === 'fastcgi' && c.name !== fc.zone) zoneSel.append(h('option', { value: c.name }, c.name));
+    for (const f of r.config.log_formats || []) if (o.access_log !== 'format:' + f.name) logSel().append(h('option', { value: 'format:' + f.name }, 'свой: ' + f.name));
+  }).catch(() => { });
   const poolBox = h('div', {}, field('Процессов PHP не больше', children), field('Память на запрос', memory), field('Время выполнения, с', exec), field('Размер загружаемого файла', upload), errs.el);
   const syncPool = () => { poolBox.style.display = own.get() ? '' : 'none'; };
   own.input.addEventListener('change', syncPool); syncPool();
   return {
-    php: h('div', {}, h('p', { class: 'muted small' }, 'По умолчанию все сайты одной версии PHP используют общий пул. Отдельный пул даёт сайту свои лимиты, свой каталог сессий и запрещает скриптам читать чужие сайты (open_basedir). Процессы запускаются только при запросах и работают от того же пользователя веб-сервера.'), own.el, poolBox),
+    php: h('div', {}, h('p', { class: 'muted small' }, 'По умолчанию все сайты одной версии PHP используют общий пул. Отдельный пул даёт сайту свои лимиты, свой каталог сессий и запрещает скриптам читать чужие сайты (open_basedir). Процессы запускаются только при запросах и работают от того же пользователя веб-сервера.'), own.el, poolBox,
+      h('h3', {}, 'Кэш ответов PHP'), h('p', { class: 'muted small' }, 'Зоны кэша создаются в «Веб-сервер → Upstream, кэш, зоны». POST-запросы и запросы с Authorization не кэшируются никогда.'), field('Зона', zoneSel), field('Хранить', zoneValid), field('Не кэшировать при cookie', skipCookies), field('Не кэшировать пути', skipPaths)),
     main: h('div', {}, ipv6.el, def.el, canon.el, maint.el, field('Адреса без режима обслуживания', maintAllow), field('Журнал запросов', logFmt), logBuf.el),
     secure: h('div', {}, field('HSTS', hsts, 'Браузер запомнит, что сайт доступен только по HTTPS, на весь срок. Отменить это на стороне посетителя нельзя.'), hstsSub.el),
     files: h('div', {}, field('Обработка адресов (try_files)', tryf), field('Индексные файлы', index), autoindex.el, field('Страница 404', p404, 'Путь внутри сайта'), field('Страница ошибок 500/502/504', p50)),
@@ -532,6 +542,7 @@ function siteOptions(o) {
       hsts: +hsts.value, hsts_subdomains: hstsSub.get(), try_files: tryf.value, index: lines(index), autoindex: autoindex.get(), page_404: p404.value.trim(), page_50x: p50.value.trim(),
       allow: lines(allow), deny: lines(deny), auth_users: users.map(u => ({ name: u.name, password: u.password || '' })), rate_limit: +rate.value || 0, rate_burst: +burst.value || 0, conn_limit: +conn.value || 0,
       security_headers: sec.get(), headers, cors_origins: lines(cors),
+      fcgi_cache: { zone: zoneSel.value, valid: zoneValid.value.trim(), skip_cookies: lines(skipCookies), skip_paths: lines(skipPaths) },
       php_pool: { enabled: own.get(), max_children: +children.value || 0, memory_limit: memory.value.trim(), max_execution: +exec.value || 0, upload_max: upload.value.trim(), display_errors: errs.get() } }),
   };
 }
@@ -562,7 +573,8 @@ function proxyRule(p, remove) {
       h('button', { class: 'sm', onclick: ping }, 'Проверить upstream')), out,
     h('details', { class: 'section' }, h('summary', {}, 'Дополнительно'),
       flag('strip_prefix', 'Убирать путь правила из адреса (/api/x → /x)'), flag('no_buffering', 'Без буферизации (SSE, потоковые ответы)'), flag('verify_tls', 'Проверять сертификат upstream (https)'),
-      h('div', { class: 'grid' }, field('Соединение, с', num('connect_timeout', '60')), field('Чтение, с', num('read_timeout', '60')), field('Отправка, с', num('send_timeout', '60')), field('Keepalive-соединений', num('keepalive', 'выключено'))),
+      h('div', { class: 'grid' }, field('Соединение, с', num('connect_timeout', '60')), field('Чтение, с', num('read_timeout', '60')), field('Отправка, с', num('send_timeout', '60')), field('Keepalive-соединений', num('keepalive', 'выключено')),
+        field('Зона кэша (proxy)', h('input', { value: p.cache_zone || '', placeholder: 'без кэша', oninput: e => p.cache_zone = e.target.value.trim() })), field('Хранить в кэше', h('input', { value: p.cache_valid || '', placeholder: '10m', oninput: e => p.cache_valid = e.target.value.trim() }))),
       h('h3', {}, 'Заголовки к upstream'), h('p', { class: 'muted small' }, 'Host, X-Real-IP и X-Forwarded-* передаются сами; заголовок с тем же именем заменяет стандартный.'), hBox,
       h('button', { class: 'sm', onclick: () => { p.headers.push({ name: '', value: '' }); drawH(); } }, '+ заголовок')));
 }
@@ -1187,12 +1199,12 @@ async function settingsTab(body) {
 }
 
 async function pageWebServer(main, sub) {
-  const tab = ['conf', 'files', 'sites', 'history'].includes(sub) ? sub : 'settings';
+  const tab = ['conf', 'files', 'sites', 'history', 'objects'].includes(sub) ? sub : 'settings';
   const body = h('div');
   const nginxTest = guard(async () => { const r = await api('POST', '/nginx/test'); modal('nginx -t', h('pre', { class: 'log ' + (r.ok ? 'okbox' : 'errbox') }, r.output || (r.ok ? 'Конфигурация корректна' : '(пусто)'))); });
   const reload = guard(async () => { await api('POST', '/nginx/reload'); toast('nginx перезагружен'); });
   main.append(pageHead('Веб-сервер', 'Конфигурация nginx: общие настройки, файлы и отдельные домены', h('button', { onclick: nginxTest }, 'Проверить конфигурацию'), h('button', { class: 'primary', onclick: reload }, 'Перезагрузить nginx')),
-    h('div', { class: 'seg versions' }, [['settings', 'Основные настройки'], ['conf', 'nginx.conf'], ['files', 'conf.d и snippets'], ['sites', 'Домены'], ['history', 'История']].map(([k, l]) =>
+    h('div', { class: 'seg versions' }, [['settings', 'Основные настройки'], ['objects', 'Upstream, кэш, зоны'], ['conf', 'nginx.conf'], ['files', 'conf.d и snippets'], ['sites', 'Домены'], ['history', 'История']].map(([k, l]) =>
       h('button', { class: k === tab ? 'on' : '', 'data-key': k, onclick: () => goTo(k === 'settings' ? 'webserver' : 'webserver/' + k) }, l))), body);
   const n = await api('GET', '/nginx');
   if (!n.installed) { body.append(empty('server', 'nginx не установлен', 'Установите его на странице «Мои сайты».', h('a', { class: 'btn primary', href: '#sites' }, 'К сайтам'))); return; }
@@ -1235,6 +1247,10 @@ async function pageWebServer(main, sub) {
         } }]);
     };
     body.append(card); await load();
+  } else if (tab === 'objects') {
+    const box = h('div');
+    body.append(box);
+    await objectsTab(box);
   } else if (tab === 'history') {
     await historyTab(body);
   } else {
@@ -1285,6 +1301,60 @@ async function foreignSites(box) {
       h('td', {}, badge(f.enabled ? 'включён' : 'выключен', f.enabled ? 'ok' : ''), f.error ? badge('не разбирается', 'err', f.error) : null),
       actionsCell(h('button', { class: 'sm', onclick: view(f) }, 'Открыть'),
         h('button', { class: 'sm', disabled: !!f.blocked, title: f.blocked || '', onclick: () => confirmBox(`Взять ${join(f.names)} под управление панели? Конфиг переедет в файл gsp-….conf без изменений (режим «ручной конфиг»), исходный отключится, но останется в sites-available.`, async () => { await api('POST', '/nginx/foreign/adopt', { path: f.path }); toast('Сайт взят под управление'); renderShell(); }, 'Взять под управление') }, 'Под управление')))), 'Таких конфигов нет')));
+}
+
+// Список однотипных объектов с полями: общий редактор для вкладки «Upstream, кэш, зоны».
+function objectList(list, fields, blank, title, note, extra) {
+  const box = h('div');
+  const input = (o, [key, label, kind, opt]) => {
+    if (kind === 'bool') return h('label', { class: 'c' }, h('input', { type: 'checkbox', name: key, checked: o[key], onchange: e => o[key] = e.target.checked }), label);
+    let el;
+    if (kind === 'select') el = h('select', { name: key, onchange: e => o[key] = e.target.value }, opt.map(([v, t]) => h('option', { value: v, selected: v === (o[key] ?? opt[0][0]) }, t)));
+    else if (kind === 'list') { el = h('textarea', { name: key, class: 'code tiny', spellcheck: 'false', placeholder: opt || '', oninput: e => o[key] = e.target.value.split('\n').map(x => x.trim()).filter(Boolean) }); el.value = (o[key] || []).join('\n'); }
+    else if (kind === 'entries') { el = h('textarea', { name: key, class: 'code tiny', spellcheck: 'false', placeholder: opt || '', oninput: e => o[key] = e.target.value.split('\n').map(x => x.trim()).filter(Boolean).map(x => { const [from, ...rest] = x.split(/\s+/); return { from, to: rest.join(' ') }; }) }); el.value = (o[key] || []).map(x => x.from + ' ' + x.to).join('\n'); }
+    else if (kind === 'number') el = h('input', { name: key, type: 'number', value: o[key] || '', placeholder: opt || '', oninput: e => o[key] = +e.target.value || 0 });
+    else el = h('input', { name: key, value: o[key] || '', placeholder: opt || '', autocapitalize: 'none', spellcheck: false, oninput: e => o[key] = e.target.value.trim() });
+    return field(label, el);
+  };
+  const draw = () => box.replaceChildren(...list.map((o, i) => h('div', { class: 'sub object' },
+    h('div', { class: 'grid' }, fields.map(f => input(o, f))),
+    h('div', { class: 'row' }, extra ? extra(o) : null, h('button', { class: 'sm danger push', onclick: () => { list.splice(i, 1); draw(); } }, 'Убрать')))));
+  draw();
+  return h('details', { class: 'section', 'data-title': title, open: list.length > 0 }, h('summary', {}, title + (list.length ? ' (' + list.length + ')' : '')), h('p', { class: 'muted small' }, note), box,
+    h('button', { class: 'sm gap-b', onclick: () => { list.push(blank()); draw(); } }, '+ добавить'));
+}
+
+async function objectsTab(root) {
+  const r = await api('GET', '/nginx/global'), g = r.config;
+  for (const k of ['upstreams', 'zones', 'caches', 'maps', 'log_formats', 'streams']) g[k] = g[k] || [];
+  const rip = g.real_ip, ca = g.catch_all, res = h('div');
+  const servers = 'по серверу на строке: 10.0.0.1:8080 weight=2';
+  const area = (v, ph, on) => { const t = h('textarea', { class: 'code tiny', spellcheck: 'false', placeholder: ph, oninput: () => on(t.value.split(/\s+/).filter(Boolean)) }); t.value = (v || []).join('\n'); return t; };
+  const header = h('input', { value: rip.header || '', placeholder: 'X-Forwarded-For', oninput: e => rip.header = e.target.value.trim() });
+  const recursive = check('Пропускать доверенные адреса в цепочке (real_ip_recursive)', rip.recursive);
+  const action = h('select', { 'aria-label': 'Неизвестный домен', onchange: e => ca.action = e.target.value }, [['', 'как настроено в nginx'], ['444', 'разорвать соединение (444)'], ['404', 'ответить 404']].map(([v, l]) => h('option', { value: v, selected: v === (ca.action || '') }, l)));
+  const disable = check('Отключить стандартный сайт «default» (иначе он тоже объявлен сервером по умолчанию)', ca.disable_default);
+  const usage = o => { const u = r.usage[o.name]; return u ? [h('span', { class: 'muted small' }, `занято ${fmtBytes(u.size)}, файлов ${u.files}`), h('button', { class: 'sm', onclick: guard(async () => { await api('POST', `/nginx/cache/${o.name}/purge`); toast('Кэш очищен'); objectsTab(root); }) }, 'Очистить')] : null; };
+  const send = check_ => guard(async () => {
+    rip.recursive = recursive.get(); ca.disable_default = disable.get();
+    res.replaceChildren();
+    try {
+      await api('PUT', '/nginx/global' + (check_ ? '?check=1' : ''), g);
+      if (check_) return res.replaceChildren(h('pre', { class: 'log okbox' }, 'nginx -t: конфигурация корректна, ничего не сохранено'));
+      toast('Применено'); await objectsTab(root); checkPending();
+    } catch (e) { res.replaceChildren(h('pre', { class: 'log errbox' }, e.message)); }
+  });
+  root.replaceChildren(h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Эти объекты панель хранит в своих файлах (conf.d/gsp-global.conf и gsp-stream.conf). Удалить зону или кэш, на которые ссылается сайт, nginx не даст.'),
+    objectList(g.upstreams, [['name', 'Имя', 'text', 'backend'], ['servers', 'Серверы', 'list', servers], ['balance', 'Алгоритм', 'select', [['', 'по очереди'], ['least_conn', 'least_conn'], ['ip_hash', 'ip_hash'], ['random', 'random']]], ['keepalive', 'Keepalive-соединений', 'number']], () => ({ name: '', servers: [] }), 'Upstream', 'Группы серверов для всех сайтов. В правиле прокси укажите http://имя.'),
+    objectList(g.zones, [['name', 'Имя', 'text', 'api'], ['kind', 'Тип', 'select', [['req', 'запросы (limit_req)'], ['conn', 'соединения (limit_conn)']]], ['key', 'Ключ', 'text', '$binary_remote_addr'], ['size', 'Память', 'text', '10m'], ['rate', 'Скорость (для запросов)', 'text', '10r/s']], () => ({ name: '', kind: 'req' }), 'Зоны лимитов', 'Подключаются в своих директивах сайта или маршрута: limit_req zone=имя burst=20;'),
+    objectList(g.caches, [['name', 'Имя', 'text', 'pages'], ['kind', 'Для чего', 'select', [['fastcgi', 'PHP (fastcgi)'], ['proxy', 'прокси']]], ['keys', 'Память под ключи', 'text', '10m'], ['max_size', 'Размер на диске', 'text', '512m'], ['inactive', 'Удалять неиспользуемое через', 'text', '60m']], () => ({ name: '', kind: 'fastcgi' }), 'Кэши', 'После создания выберите кэш в настройках сайта (вкладка «PHP») или в правиле прокси.', usage),
+    objectList(g.maps, [['name', 'Новая переменная (без $)', 'text', 'is_bot'], ['geo', 'По IP-адресу (geo)', 'bool'], ['source', 'Источник', 'text', '$http_user_agent'], ['default', 'По умолчанию', 'text', '0'], ['entries', 'Строки «откуда куда»', 'entries', '~*bot 1\n10.0.0.0/8 1']], () => ({ name: '', source: '', default: '', entries: [] }), 'map и geo', 'Таблицы «вход → значение». Пробелы внутри «откуда» не поддерживаются.'),
+    objectList(g.log_formats, [['name', 'Имя', 'text', 'timing'], ['json', 'JSON', 'bool'], ['fields', 'Переменные, по одной', 'list', 'remote_addr\ntime_iso8601\nrequest\nstatus\nrequest_time']], () => ({ name: '', fields: ['remote_addr', 'time_iso8601', 'request', 'status', 'request_time'] }), 'Форматы журнала', 'Выбираются в настройках сайта.'),
+    objectList(g.streams, [['name', 'Имя', 'text', 'db'], ['listen', 'Порт на сервере', 'number', '3307'], ['udp', 'UDP', 'bool'], ['servers', 'Куда', 'list', servers], ['allow', 'Разрешить только', 'list', '10.0.0.0/8'], ['timeout', 'Таймаут простоя', 'text', '10m']], () => ({ name: '', servers: [] }), 'Проброс TCP/UDP (stream)', 'Нужен модуль libnginx-mod-stream. Порты 22, 80 и 443 заняты другими службами.'),
+    h('details', { class: 'section', 'data-title': 'Реальный IP', open: (rip.from || []).length > 0 }, h('summary', {}, 'Реальный IP за прокси'), h('p', { class: 'muted small' }, 'Если перед сервером стоит балансировщик или CDN, перечислите его адреса: тогда в журналах и лимитах будет IP посетителя.'),
+      field('Доверенные адреса', area(rip.from, '10.0.0.0/8', v => rip.from = v)), field('Заголовок', header), recursive.el),
+    h('details', { class: 'section', 'data-title': 'Неизвестный домен', open: !!ca.action }, h('summary', {}, 'Неизвестный домен'), field('Что отвечать, если ни один сайт не подошёл', action), disable.el),
+    h('div', { class: 'row gap-t' }, h('button', { onclick: send(true) }, 'Проверить'), h('button', { class: 'primary', onclick: send(false) }, 'Сохранить и применить')), res));
 }
 
 // ---------- Файлы ----------
