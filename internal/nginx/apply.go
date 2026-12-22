@@ -328,6 +328,35 @@ func emergSince(path string, offset int64) string {
 	return ""
 }
 
+func (m *Manager) quiet() time.Duration {
+	if m.ReloadWait != 0 && m.ReloadWait < time.Second {
+		return m.ReloadWait / 4
+	}
+	return 900 * time.Millisecond // повторы bind идут каждые 500 мс
+}
+
+// waitQuiet ждёт, пока файл не перестанет расти (не дольше 6 секунд).
+func waitQuiet(ctx context.Context, path string, quiet time.Duration) {
+	var size int64 = -1
+	last, deadline := time.Now(), time.Now().Add(6*time.Second)
+	for time.Now().Before(deadline) {
+		var now int64
+		if st, err := os.Stat(path); err == nil {
+			now = st.Size()
+		}
+		if now != size {
+			size, last = now, time.Now()
+		} else if time.Since(last) >= quiet {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
 // reloadVerified перезагружает nginx и ждёт новых рабочих процессов: команда reload
 // завершается успешно и тогда, когда nginx отверг конфиг (например, порт занят).
 func (m *Manager) reloadVerified(ctx context.Context) error {
@@ -353,6 +382,9 @@ func (m *Manager) reloadVerified(ctx context.Context) error {
 	deadline := time.Now().Add(wait)
 	for {
 		if l := emergSince(errLog, offset); l != "" {
+			// при ошибке bind nginx повторяет попытки ещё несколько секунд и всё это время
+			// пишет [emerg]; ждём, пока он закончит, иначе эти строки спутаются с откатом
+			waitQuiet(ctx, errLog, m.quiet())
 			return fmt.Errorf("nginx не принял конфигурацию: %s", l)
 		}
 		_, now := m.workers()
