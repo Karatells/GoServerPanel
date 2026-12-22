@@ -17,6 +17,7 @@ type Config struct {
 	TLSKey          string
 	AllowCIDRs      []string
 	DryRun          bool
+	NginxConfDir    string // каталог с nginx.conf, conf.d и snippets
 	NginxAvailable  string
 	NginxEnabled    string
 	NginxBin        string
@@ -37,6 +38,7 @@ func Default() Config {
 	return Config{
 		Listen:          "0.0.0.0:8443",
 		DataDir:         "/var/lib/goserverpanel",
+		NginxConfDir:    "/etc/nginx",
 		NginxAvailable:  "/etc/nginx/sites-available",
 		NginxEnabled:    "/etc/nginx/sites-enabled",
 		NginxBin:        "nginx",
@@ -133,6 +135,7 @@ func Load(path string) (Config, error) {
 	str("data_dir", &c.DataDir)
 	str("tls_cert", &c.TLSCert)
 	str("tls_key", &c.TLSKey)
+	str("nginx_conf_dir", &c.NginxConfDir)
 	str("nginx_sites_available", &c.NginxAvailable)
 	str("nginx_sites_enabled", &c.NginxEnabled)
 	str("nginx_bin", &c.NginxBin)

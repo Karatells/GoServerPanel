@@ -62,6 +62,8 @@ function modal(title, body, buttons, wide) {
   const close = () => ov.remove();
   ov.addEventListener('mousedown', e => { if (e.target === ov && !sticky) close(); });
   ov.addEventListener('keydown', e => { if (e.key === 'Escape' && !sticky) close(); });
+  const unfit = fitViewport(ov);
+  new MutationObserver((_, o) => { if (!ov.isConnected) { unfit(); o.disconnect(); } }).observe(document.body, { childList: true });
   document.body.append(ov);
   const first = ov.querySelector('input:not([type=checkbox]):not([type=file]), textarea, select');
   if (first) first.focus(); else foot.lastElementChild.focus();
@@ -85,8 +87,31 @@ function segmented(items, active, onPick) {
 const actionsCell = (...btns) => h('td', { class: 'actions' }, h('div', { class: 'row end' }, btns));
 function table(head, rows, emptyText) {
   return h('div', { class: 'table-wrap' }, h('table', {},
-    head ? h('thead', {}, h('tr', {}, head.map(x => h('th', {}, x)))) : null,
+    head ? h('thead', {}, h('tr', {}, head.map(x => Array.isArray(x) ? h('th', { class: x[1] }, x[0]) : h('th', {}, x)))) : null,
     h('tbody', {}, rows.length ? rows : h('tr', {}, h('td', { colspan: head ? head.length : 4, class: 'muted' }, emptyText || 'Пусто')))));
+}
+// Редактор конфигурации: табуляция = 4 пробела, Ctrl+S — сохранить, результат nginx -t под полем.
+function confEditor(text, { tall, onSave, onCheck, extra }) {
+  const ta = h('textarea', { spellcheck: 'false', class: tall ? 'tall code' : 'code', wrap: 'off' }); ta.value = text;
+  const res = h('div');
+  const dirty = h('span', { class: 'muted small' });
+  let orig = text;
+  const mark = () => { dirty.textContent = ta.value === orig ? '' : '● есть несохранённые изменения'; };
+  const show = (ok, msg) => res.replaceChildren(ok == null ? '' : h('pre', { class: 'log ' + (ok ? 'okbox' : 'errbox') }, msg));
+  const run = async fn => { show(null); try { await fn(ta.value); } catch (e) { show(false, e.message); } };
+  const check = onCheck ? () => run(async v => { await onCheck(v); show(true, 'nginx -t: конфигурация корректна'); }) : null;
+  const save = () => run(async v => { await onSave(v); orig = v; mark(); show(true, 'Сохранено, nginx -t пройден, nginx перезагружен'); });
+  ta.addEventListener('input', mark);
+  ta.addEventListener('keydown', e => {
+    if (e.key === 'Tab' && !e.ctrlKey && !e.altKey) {
+      e.preventDefault(); const s = ta.selectionStart; ta.setRangeText('    ', s, ta.selectionEnd, 'end');
+      mark();
+    } else if ((e.ctrlKey || e.metaKey) && e.code === 'KeyS') { e.preventDefault(); save(); }
+  });
+  const bar = h('div', { class: 'row gap-t' },
+    check ? h('button', { onclick: check }, 'Проверить') : null,
+    h('button', { class: 'primary', onclick: save }, 'Сохранить и применить'), extra, dirty);
+  return { el: h('div', {}, ta, bar, res), ta, set: v => { ta.value = v; mark(); }, get: () => ta.value, markSaved: () => { orig = ta.value; mark(); } };
 }
 const wsURL = p => (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + p;
 
@@ -126,8 +151,8 @@ function jobModal(jobId, title, onDone) {
 // ---------- каркас и навигация ----------
 // Разделы — в верхней строке (на телефоне — в нижней), подразделы — вкладками внутри раздела.
 const NAV = [
-  { id: 'dashboard', label: 'Обзор', icon: 'dashboard', tabs: [['dashboard', 'Обзор', pageDashboard]] },
-  { id: 'sites', label: 'Сайты', icon: 'globe', tabs: [['sites', 'Мои сайты', pageSites], ['cms', 'Установить CMS', pageCMS]] },
+  { id: 'dashboard', label: 'Обзор', icon: 'dashboard', tabs: [['dashboard', 'Обзор', pageDashboard], ['processes', 'Процессы', pageProcesses, true]] },
+  { id: 'sites', label: 'Сайты', icon: 'globe', tabs: [['sites', 'Мои сайты', pageSites], ['cms', 'Установить CMS', pageCMS], ['webserver', 'Веб-сервер', pageWebServer, true]] },
   { id: 'php', label: 'PHP', icon: 'code', tabs: [['php', 'PHP', pagePHP]] },
   { id: 'db', label: 'Базы', icon: 'database', tabs: [['db', 'Базы данных', pageDB]] },
   { id: 'pki', label: 'SSL', icon: 'shield', tabs: [['pki', 'SSL / PKI', pagePKI]] },
@@ -167,6 +192,14 @@ function theme() {
   document.documentElement.dataset.theme = t || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
 }
 theme();
+// Пока открыто окно или поиск, страница под ним не прокручивается; окно подстраивается под видимую область (экранная клавиатура).
+new MutationObserver(() => document.body.classList.toggle('noscroll', !!document.querySelector('.overlay'))).observe(document.body, { childList: true });
+function fitViewport(ov) {
+  const vv = window.visualViewport; if (!vv) return () => { };
+  const fit = () => { ov.style.top = vv.offsetTop + 'px'; ov.style.height = vv.height + 'px'; ov.style.bottom = 'auto'; };
+  vv.addEventListener('resize', fit); vv.addEventListener('scroll', fit); fit();
+  return () => { vv.removeEventListener('resize', fit); vv.removeEventListener('scroll', fit); };
+}
 
 const isAdmin = () => ME.user.role === 'admin';
 const route = () => { const [page, sub] = (location.hash.slice(1) || 'dashboard').split('/'); return { page, sub }; };
@@ -174,7 +207,7 @@ const goTo = hash => { if (location.hash === '#' + hash) renderShell(); else loc
 
 function renderShell() {
   const { page: cur, sub } = route();
-  const visible = NAV.filter(s => !s.admin || isAdmin());
+  const visible = NAV.filter(s => !s.admin || isAdmin()).map(s => ({ ...s, tabs: s.tabs.filter(t => !t[3] || isAdmin()) }));
   const section = visible.find(s => s.tabs.some(t => t[0] === cur)) || visible[0];
   const tab = section.tabs.find(t => t[0] === cur) || section.tabs[0];
   const main = h('main', { class: 'main' });
@@ -207,7 +240,8 @@ async function openPalette() {
   const items = [];
   const add = (label, hint, run) => items.push({ label, hint, run });
   if (isAdmin()) add('Добавить сайт', 'действие', () => siteForm(null, () => goTo('sites')));
-  for (const s of NAV) if (!s.admin || isAdmin()) for (const t of s.tabs) add(t[1], 'раздел', () => goTo(t[0]));
+  for (const s of NAV) if (!s.admin || isAdmin()) for (const t of s.tabs) if (!t[3] || isAdmin()) add(t[1], 'раздел', () => goTo(t[0]));
+  if (isAdmin()) { add('Веб-сервер: настройки nginx', 'раздел', () => goTo('webserver')); add('Веб-сервер: nginx.conf', 'раздел', () => goTo('webserver/conf')); add('Веб-сервер: файлы conf.d и snippets', 'раздел', () => goTo('webserver/files')); }
   for (const [k, l, adm] of SETTINGS) if (!adm || isAdmin()) add('Настройки: ' + l, 'раздел', () => goTo('settings/' + k));
   const input = h('input', { placeholder: 'Куда перейти? Раздел, сайт или действие…', 'aria-label': 'Быстрый переход' });
   const list = h('div', { class: 'palette-list' });
@@ -230,10 +264,13 @@ async function openPalette() {
     else if (e.key === 'Enter') { e.preventDefault(); pick(sel); }
   });
   ov.addEventListener('mousedown', e => { if (e.target === ov) ov.remove(); });
+  const unfit = fitViewport(ov);
+  new MutationObserver((_, o) => { if (!ov.isConnected) { unfit(); o.disconnect(); } }).observe(document.body, { childList: true });
   document.body.append(ov); draw(); input.focus();
   try {
     for (const s of await api('GET', '/sites')) {
       if (isAdmin()) add('Изменить ' + s.domain, 'сайт', () => siteForm(s, () => goTo('sites')));
+      if (isAdmin()) add('nginx-конфиг ' + s.domain, 'сайт', () => siteConfig(s));
       add('Логи ' + s.domain, 'сайт', () => siteLogs(s));
       add('Открыть ' + s.domain, 'в новой вкладке', () => window.open(siteURL(s), '_blank', 'noopener'));
     }
@@ -416,7 +453,7 @@ async function pageSites(main) {
   await load();
 }
 
-async function siteForm(s, done) {
+async function siteForm(s, done, startTab) {
   const isNew = !s;
   s = s || { domain: '', aliases: [], root: '', php_version: '', force_https: false, cert_id: '', proxies: [], redirects: [], cache: true, max_body: '64m' };
   let php, pki;
@@ -447,7 +484,19 @@ async function siteForm(s, done) {
     h('select', { class: 'w-xs', onchange: e => r.code = +e.target.value }, [301, 302, 307, 308].map(c => h('option', { value: c, selected: c === (r.code || 301) }, c))),
     h('button', { class: 'sm danger', onclick: () => { redirects.splice(i, 1); drawR(); } }, '✕'))));
   drawP(); drawR();
+  const extra = h('textarea', { spellcheck: 'false', class: 'code short', placeholder: '# например:\nadd_header X-Frame-Options SAMEORIGIN;\nlocation /api/ {\n    proxy_pass http://127.0.0.1:3000;\n}' }); extra.value = s.extra || '';
+  extra.addEventListener('keydown', e => { if (e.key === 'Tab' && !e.ctrlKey) { e.preventDefault(); extra.setRangeText('    ', extra.selectionStart, extra.selectionEnd, 'end'); } });
+  const SNIPPETS = [
+    ['Заголовки безопасности', 'add_header X-Frame-Options SAMEORIGIN always;\nadd_header X-Content-Type-Options nosniff always;\nadd_header Referrer-Policy strict-origin-when-cross-origin always;'],
+    ['CORS для всех', 'add_header Access-Control-Allow-Origin * always;\nadd_header Access-Control-Allow-Methods "GET, POST, OPTIONS" always;'],
+    ['Сжатие gzip', 'gzip on;\ngzip_types text/plain text/css application/json application/javascript text/xml application/xml image/svg+xml;'],
+    ['Доступ только из локальной сети', 'allow 10.0.0.0/8;\nallow 192.168.0.0/16;\nallow 127.0.0.1;\ndeny all;'],
+    ['Таймауты для долгих запросов', 'proxy_read_timeout 300s;\nfastcgi_read_timeout 300s;\nsend_timeout 300s;'],
+  ];
   const panes = {
+    nginx: h('div', {}, h('p', { class: 'muted small' }, 'Директивы вставляются в server-блок сайта (и в HTTP-, и в HTTPS-вариант), остальные настройки сохраняются. Перед применением выполняется nginx -t; при ошибке ничего не меняется.'),
+      h('div', { class: 'row gap-b' }, SNIPPETS.map(([l, t]) => h('button', { class: 'sm', title: 'Добавить в конец', onclick: () => { extra.value = (extra.value.trim() ? extra.value.replace(/\s*$/, '\n\n') : '') + t + '\n'; extra.focus(); } }, '+ ' + l))),
+      extra, h('div', { class: 'row gap-t' }, h('button', { class: 'sm', onclick: () => { if (s.id) siteConfig(s, done); else toast('Сначала сохраните сайт', true); }, title: 'Полный конфиг файлом' }, 'Открыть полный конфиг…'))),
     main: h('div', {}, field('Домен', domain), field('Алиасы', aliases), field('Корневая директория', root),
       field('Версия PHP', phpSel, 'Показаны установленные версии. Другие — в разделе «PHP».'), field('Максимальный размер запроса', maxBody), cache.el),
     secure: h('div', {}, field('Сертификат', certSel, 'Выпускаются в разделе «SSL».'), force.el, prot.el, protNote),
@@ -456,15 +505,15 @@ async function siteForm(s, done) {
   };
   const tabs = h('div'), body = h('div', { class: 'tab-body' });
   const show = k => {
-    tabs.replaceChildren(segmented([['main', 'Основное'], ['secure', 'HTTPS и доступ'], ['routes', 'Прокси и редиректы', proxies.length + redirects.length]], k, show));
+    tabs.replaceChildren(segmented([['main', 'Основное'], ['secure', 'HTTPS и доступ'], ['routes', 'Прокси и редиректы', proxies.length + redirects.length], ['nginx', 'Nginx', extra.value.trim() ? '•' : '']], k, show));
     body.replaceChildren(panes[k]);
   };
-  show('main');
+  show(startTab || 'main');
   modal(isNew ? 'Новый сайт' : 'Сайт ' + s.domain, h('div', {},
     s.raw_config ? h('div', { class: 'banner' }, 'У сайта ручной конфиг nginx: настройки из этой формы не изменят его. Вернуть генерируемый можно через «Конфиг».') : null, tabs, body),
     [{ label: 'Отмена' }, {
       label: 'Сохранить', primary: true, onclick: async () => {
-        const data = { ...s, domain: domain.value, aliases: aliases.value.split(',').map(x => x.trim()).filter(Boolean), root: root.value.trim(), php_version: phpSel.value, cert_id: certSel.value, force_https: force.get(), cache: cache.get(), protected: prot.get(), max_body: maxBody.value, proxies, redirects };
+        const data = { ...s, domain: domain.value, aliases: aliases.value.split(',').map(x => x.trim()).filter(Boolean), root: root.value.trim(), php_version: phpSel.value, cert_id: certSel.value, force_https: force.get(), cache: cache.get(), protected: prot.get(), max_body: maxBody.value, proxies, redirects, extra: extra.value };
         await (isNew ? api('POST', '/sites', data) : api('PUT', '/sites/' + s.id, data));
         toast('Сайт сохранён');
         if (done) done();
@@ -474,11 +523,13 @@ async function siteForm(s, done) {
 
 async function siteConfig(s, done) {
   const c = await api('GET', `/sites/${s.id}/config`);
-  const ta = h('textarea', { spellcheck: 'false' }); ta.value = c.config;
-  const save = config => async () => { await api('PUT', `/sites/${s.id}/config`, { config }); toast('Конфиг применён'); if (done) done(); };
-  modal('nginx-конфиг: ' + s.domain, h('div', {},
-    h('p', { class: 'muted small' }, c.raw ? 'Используется ВРУЧНУЮ изменённый конфиг. «Вернуть генерируемый» сбросит правки.' : 'Показан сгенерированный конфиг. После сохранения он станет ручным и перестанет обновляться при изменении настроек сайта. Перед применением выполняется nginx -t; при ошибке изменения откатываются.'), ta),
-    isAdmin() ? [{ label: 'Отмена' }, { label: 'Вернуть генерируемый', onclick: () => save('')() }, { label: 'Сохранить и применить', primary: true, onclick: () => save(ta.value)() }] : null, true);
+  const put = (config, check) => api('PUT', `/sites/${s.id}/config` + (check ? '?check=1' : ''), { config });
+  const ed = confEditor(c.config, { tall: true, onCheck: v => put(v, true), onSave: async v => { await put(v, false); if (done) done(); },
+    extra: [h('button', { title: 'Показать конфиг, который панель сгенерирует по настройкам сайта', onclick: () => ed.set(c.generated) }, 'Подставить сгенерированный'),
+      c.raw ? h('button', { class: 'danger', onclick: guard(async () => { await put('', false); toast('Возвращён генерируемый конфиг'); m.close(); if (done) done(); }) }, 'Сбросить ручные правки') : null] });
+  const m = modal('nginx-конфиг: ' + s.domain, h('div', {},
+    h('p', { class: 'muted small' }, c.raw ? 'Сейчас используется ВРУЧНУЮ изменённый конфиг: настройки из формы сайта на него не влияют.' : 'Показан сгенерированный конфиг. После сохранения он станет ручным и перестанет обновляться при изменении настроек сайта. Если нужно лишь добавить пару директив — проще «Свои директивы» в форме сайта (вкладка «Nginx»).'),
+    isAdmin() ? ed.el : h('pre', { class: 'log' }, c.config)), [{ label: 'Закрыть' }], true);
 }
 
 async function siteLogs(s) {
@@ -550,10 +601,10 @@ async function pagePHP(main, sub) {
     chips.replaceChildren(segmented([['all', 'Все'], ['installed', 'Установленные', mods.filter(tests.installed).length], ['available', 'Доступные'], ['updates', 'Обновления', mods.filter(tests.updates).length]], filter, k => { filter = k; drawList(); }));
     const shown = mods.filter(m => tests[filter](m) && (m.name + ' ' + m.extensions.join(' ')).toLowerCase().includes(q))
       .sort((a, b) => (b.installed - a.installed) || a.name.localeCompare(b.name));
-    list.replaceChildren(table(['Модуль', 'Состояние', 'Версия', ''], shown.map(m => h('tr', { 'data-module': m.name },
+    list.replaceChildren(table(['Модуль', 'Состояние', ['Версия', 'hide-s'], ''], shown.map(m => h('tr', { 'data-module': m.name },
       h('td', {}, h('b', {}, m.name), m.extensions.length > 1 || (m.extensions.length === 1 && m.extensions[0] !== m.name) ? h('div', { class: 'muted small' }, m.extensions.join(', ')) : null),
       h('td', {}, moduleState(m), m.required ? h('span', { class: 'gap-l' }, badge('обязательный', '', 'От пакета зависит сам PHP-FPM: его нельзя удалить')) : null),
-      h('td', { class: 'small muted mono', title: m.upgradable ? 'Доступна ' + m.candidate : '' }, (m.version || m.candidate || '').replace(/\+.*$/, '').replace(/^\d+:/, ''), m.upgradable ? h('span', { class: 'gap-l' }, badge('есть обновление', 'warn')) : null),
+      h('td', { class: 'small muted mono hide-s', title: m.upgradable ? 'Доступна ' + m.candidate : '' }, (m.version || m.candidate || '').replace(/\+.*$/, '').replace(/^\d+:/, ''), m.upgradable ? h('span', { class: 'gap-l' }, badge('есть обновление', 'warn')) : null),
       isAdmin() ? actionsCell(
         !m.installed ? h('button', { class: 'sm primary', onclick: run(m, 'install') }, 'Установить') : null,
         m.installed && m.extensions.length ? h('label', { class: 'switch', title: m.enabled ? 'Выключить' : 'Включить' },
@@ -849,6 +900,159 @@ function simpleTerm(holder, send) {
       return { cols: Math.max(20, Math.floor((el.clientWidth - 16) / cw)), rows: Math.max(5, Math.floor((el.clientHeight - 16) / lh)) };
     },
   };
+}
+
+// ---------- Процессы (аналог htop) ----------
+const fmtDur = s => { s = Math.floor(s); const d = Math.floor(s / 86400), hh = Math.floor(s % 86400 / 3600), mm = Math.floor(s % 3600 / 60), ss = s % 60; const p = n => String(n).padStart(2, '0'); return (d ? d + 'д ' : '') + (hh || d ? hh + ':' + p(mm) : mm) + ':' + p(ss); };
+
+async function pageProcesses(main) {
+  let data = { procs: [], cpus: 1 }, st = null, sel = 0, sortKey = 'cpu', sortDir = -1, paused = false, tree = false, kernel = false, every = 2000, timer;
+  const q = h('input', { type: 'search', class: 'filter', placeholder: 'Фильтр: имя, команда, пользователь, PID…', 'aria-label': 'Фильтр процессов' });
+  const head = h('div', { class: 'grid stats ptiles' }), bar = h('div'), body = h('div', { class: 'card ptable' });
+  const tgl = (label, get, set, title) => { const c = check(label, get()); c.input.addEventListener('change', () => { set(c.get()); draw(); }); c.el.title = title || ''; return c.el; };
+  const pauseBtn = h('button', { onclick: () => { paused = !paused; pauseBtn.textContent = paused ? '▶ Продолжить' : '⏸ Пауза'; if (!paused) tick(); } }, '⏸ Пауза');
+  const speed = h('select', { class: 'w-s', 'aria-label': 'Интервал обновления', onchange: e => { every = +e.target.value; schedule(); } }, [[1000, 'каждую 1 с'], [2000, 'каждые 2 с'], [5000, 'каждые 5 с']].map(([v, l]) => h('option', { value: v, selected: v === every }, l)));
+  main.append(pageHead('Процессы', 'Как htop: сортировка по столбцам, дерево, сигналы', pauseBtn), head,
+    h('div', { class: 'row gap-b' }, q, tgl('Дерево', () => tree, v => tree = v, 'Показать вложенность процессов'), tgl('Потоки ядра', () => kernel, v => kernel = v), speed), bar, body);
+  const meter = (title, pct, text) => h('div', { class: 'card tile' }, h('div', { class: 'row sp' }, h('b', {}, title), h('span', { class: 'small muted' }, text)),
+    h('div', { class: 'bar' }, h('i', { class: pct > 90 ? 'crit' : pct > 75 ? 'hi' : '', style: 'width:' + Math.min(100, pct).toFixed(0) + '%' })));
+  const drawHead = () => {
+    if (!st) return;
+    const mp = st.mem_total ? st.mem_used / st.mem_total * 100 : 0, sp = st.swap_total ? st.swap_used / st.swap_total * 100 : 0;
+    head.replaceChildren(meter('CPU', st.cpu, st.cpu.toFixed(0) + ' % · ' + data.cpus + ' яд.'), meter('Память', mp, fmtBytes(st.mem_used) + ' / ' + fmtBytes(st.mem_total) + (st.swap_total ? ' · swap ' + sp.toFixed(0) + '%' : '')),
+      h('div', { class: 'card tile' }, h('div', { class: 'row sp' }, h('b', {}, 'Нагрузка'), h('span', { class: 'mono small' }, st.load.map(x => x.toFixed(2)).join('  '))),
+        h('div', { class: 'small muted' }, `Процессов: ${data.procs.length} · потоков: ${data.threads} · работают: ${data.running} · аптайм ${fmtUptime(st.uptime)}`)));
+  };
+  const keys = { pid: p => p.pid, user: p => p.user, cpu: p => p.cpu, mem: p => p.rss, time: p => p.cpu_time, cmd: p => p.cmd.toLowerCase() };
+  const COLS = [['pid', 'PID', ''], ['user', 'Пользователь', 'hide-s'], ['cpu', 'CPU %', ''], ['mem', 'Память', ''], ['time', 'Время', 'hide-s'], ['cmd', 'Команда', '']];
+  const order = list => {
+    const k = keys[sortKey], cmp = (a, b) => { const x = k(a), y = k(b); return (x < y ? -1 : x > y ? 1 : a.pid - b.pid) * sortDir; };
+    return list.sort(cmp);
+  };
+  function rows() {
+    const text = q.value.trim().toLowerCase();
+    let list = data.procs.filter(p => kernel || !p.kernel);
+    if (text) return order(list.filter(p => (p.pid + ' ' + p.user + ' ' + p.name + ' ' + p.cmd).toLowerCase().includes(text))).map(p => [p, 0]);
+    if (!tree) return order(list).map(p => [p, 0]);
+    const ids = new Set(list.map(p => p.pid)), kids = new Map(), roots = [];
+    for (const p of list) { if (ids.has(p.ppid) && p.ppid !== p.pid) { if (!kids.has(p.ppid)) kids.set(p.ppid, []); kids.get(p.ppid).push(p); } else roots.push(p); }
+    const out = [], walk = (p, d) => { out.push([p, d]); order(kids.get(p.pid) || []).forEach(c => walk(c, d + 1)); };
+    order(roots).forEach(p => walk(p, 0));
+    return out;
+  }
+  const signal = (p, sig, label) => () => {
+    const go = async () => { await api('POST', `/processes/${p.pid}/signal`, { signal: sig }); toast(`${label}: PID ${p.pid}`); setTimeout(tick, 400); };
+    if (sig === 'KILL' || sig === 'TERM') confirmBox(`${sig === 'KILL' ? 'Принудительно убить' : 'Завершить'} процесс ${p.pid} (${p.name})? Несохранённые данные программы могут пропасть.`, go, sig === 'KILL' ? 'Убить' : 'Завершить');
+    else guard(go)();
+  };
+  const niceDlg = p => { const n = h('input', { type: 'number', min: -20, max: 19, value: p.nice }); modal('Приоритет PID ' + p.pid, h('div', {}, h('p', { class: 'muted small' }, 'Nice от -20 (самый высокий приоритет) до 19 (самый низкий). 0 — обычный.'), field('Nice', n)), [{ label: 'Отмена' }, { label: 'Применить', primary: true, onclick: async () => { await api('POST', `/processes/${p.pid}/nice`, { nice: +n.value }); setTimeout(tick, 400); } }]); };
+  function draw() {
+    drawHead();
+    const list = rows(), cur = data.procs.find(p => p.pid === sel);
+    bar.replaceChildren(cur ? h('div', { class: 'card pactions' }, h('div', { class: 'grow' }, h('b', {}, 'PID ' + cur.pid + ' · ' + cur.name), h('div', { class: 'small muted ellipsis' }, cur.user + ' · ' + cur.cmd)),
+      h('div', { class: 'row' }, h('button', { class: 'sm', onclick: signal(cur, 'TERM', 'Завершить') }, 'Завершить'), h('button', { class: 'sm danger', onclick: signal(cur, 'KILL', 'Убить') }, 'Убить'),
+        h('button', { class: 'sm', title: 'SIGHUP — многие службы перечитывают конфиг', onclick: signal(cur, 'HUP', 'HUP') }, 'Перечитать'),
+        h('button', { class: 'sm', onclick: signal(cur, cur.state === 'T' ? 'CONT' : 'STOP', cur.state === 'T' ? 'Продолжить' : 'Пауза') }, cur.state === 'T' ? 'Продолжить' : 'Приостановить'),
+        h('button', { class: 'sm', onclick: () => niceDlg(cur) }, 'Приоритет'), h('button', { class: 'sm', onclick: () => { sel = 0; draw(); } }, '✕'))) : '');
+    const arrow = k => k === sortKey ? (sortDir < 0 ? ' ▼' : ' ▲') : '';
+    const th = COLS.map(([k, l, c]) => h('th', { class: 'sortable ' + c, onclick: () => { if (sortKey === k) sortDir = -sortDir; else { sortKey = k; sortDir = k === 'pid' || k === 'user' || k === 'cmd' ? 1 : -1; } draw(); } }, l + arrow(k)));
+    const shown = list.slice(0, 500);
+    body.replaceChildren(h('div', { class: 'table-wrap' }, h('table', { class: 'procs' }, h('thead', {}, h('tr', {}, th)),
+      h('tbody', {}, shown.map(([p, d]) => h('tr', { class: p.pid === sel ? 'sel' : '', 'data-pid': p.pid, onclick: () => { sel = sel === p.pid ? 0 : p.pid; draw(); } },
+        h('td', { class: 'mono' }, p.pid), h('td', { class: 'hide-s' }, p.user),
+        h('td', { class: 'cpu' }, h('span', { class: 'cbar' }, h('i', { class: p.cpu > 80 ? 'crit' : p.cpu > 30 ? 'hi' : '', style: 'width:' + Math.min(100, p.cpu / Math.max(1, data.cpus)) + '%' })), p.cpu.toFixed(1)),
+        h('td', { class: 'small' }, fmtBytes(p.rss), h('span', { class: 'muted' }, ' · ' + p.mem.toFixed(1) + '%')),
+        h('td', { class: 'mono small hide-s' }, fmtDur(p.cpu_time)),
+        h('td', { title: p.cmd, class: 'cmd' + (p.kernel ? ' muted' : '') + (p.state === 'Z' ? ' zombie' : '') }, d ? h('span', { class: 'muted', style: 'padding-left:' + Math.min(d, 12) * 14 + 'px' }, '└ ') : '', p.state === 'T' ? '⏸ ' : '', p.state === 'Z' ? '☠ ' : '', p.cmd)))))),
+      list.length > shown.length ? h('div', { class: 'muted small pad' }, `Показаны первые ${shown.length} из ${list.length}: уточните фильтр.`) : '', !list.length ? h('div', { class: 'muted pad' }, 'Ничего не найдено') : '');
+  }
+  const tick = async () => {
+    if (paused || document.hidden) return;
+    try { [data, st] = await Promise.all([api('GET', '/processes'), api('GET', '/stats')]); draw(); } catch (e) { toast(e.message, true); }
+  };
+  const schedule = () => { clearInterval(timer); timer = setInterval(tick, every); };
+  q.addEventListener('input', draw);
+  cleanups.push(() => clearInterval(timer));
+  await tick(); await new Promise(r => setTimeout(r, 900)); await tick(); schedule();
+}
+
+// ---------- Веб-сервер (nginx) ----------
+const NGX_FIELDS = [
+  ['worker_processes', 'Рабочие процессы', 'auto', 'auto — по числу ядер процессора', 'text'],
+  ['worker_connections', 'Соединений на процесс', '768', 'Сколько клиентов один процесс обслуживает одновременно', 'text'],
+  ['worker_rlimit_nofile', 'Лимит открытых файлов', '', 'Поднимите вместе с числом соединений (обычно в 2 раза больше)', 'text'],
+  ['keepalive_timeout', 'Keep-alive, сек', '65', 'Сколько держать соединение открытым после ответа', 'text'],
+  ['client_max_body_size', 'Максимальный размер запроса', '1m', 'Общий лимит для загрузок; у сайта может быть свой', 'text'],
+  ['server_tokens', 'Версия nginx в ответах', 'on', 'Выключите, чтобы не показывать версию сервера', 'onoff'],
+  ['gzip', 'Сжатие gzip', 'off', 'Экономит трафик, немного нагружает процессор', 'onoff'],
+  ['gzip_comp_level', 'Уровень сжатия (1–9)', '1', 'Чем выше, тем меньше трафика и больше нагрузка', 'text'],
+];
+
+async function pageWebServer(main, sub) {
+  const tab = ['conf', 'files', 'sites'].includes(sub) ? sub : 'settings';
+  const body = h('div');
+  const nginxTest = guard(async () => { const r = await api('POST', '/nginx/test'); modal('nginx -t', h('pre', { class: 'log ' + (r.ok ? 'okbox' : 'errbox') }, r.output || (r.ok ? 'Конфигурация корректна' : '(пусто)'))); });
+  const reload = guard(async () => { await api('POST', '/nginx/reload'); toast('nginx перезагружен'); });
+  main.append(pageHead('Веб-сервер', 'Конфигурация nginx: общие настройки, файлы и отдельные домены', h('button', { onclick: nginxTest }, 'Проверить конфигурацию'), h('button', { class: 'primary', onclick: reload }, 'Перезагрузить nginx')),
+    h('div', { class: 'seg versions' }, [['settings', 'Основные настройки'], ['conf', 'nginx.conf'], ['files', 'conf.d и snippets'], ['sites', 'Домены']].map(([k, l]) =>
+      h('button', { class: k === tab ? 'on' : '', 'data-key': k, onclick: () => goTo(k === 'settings' ? 'webserver' : 'webserver/' + k) }, l))), body);
+  const n = await api('GET', '/nginx');
+  if (!n.installed) { body.append(empty('server', 'nginx не установлен', 'Установите его на странице «Мои сайты».', h('a', { class: 'btn primary', href: '#sites' }, 'К сайтам'))); return; }
+  if (tab === 'settings') {
+    const cur = (await api('GET', '/nginx/settings')).values, inputs = {};
+    const grid = h('div', { class: 'grid' }, NGX_FIELDS.map(([k, label, def, hint, kind]) => {
+      inputs[k] = kind === 'onoff' ? h('select', { name: k }, [['', 'по умолчанию (' + def + ')'], ['on', 'включено'], ['off', 'выключено']].map(([v, l]) => h('option', { value: v, selected: v === cur[k] }, l)))
+        : h('input', { name: k, value: cur[k] || '', placeholder: def ? 'по умолчанию: ' + def : 'не задано' });
+      return field(label + '  (' + k + ')', inputs[k], hint);
+    }));
+    const values = () => Object.fromEntries(NGX_FIELDS.map(([k]) => [k, inputs[k].value.trim()]));
+    const res = h('div');
+    const send = check => guard(async () => { res.replaceChildren(); try { await api('PUT', '/nginx/settings', { values: values(), check }); res.replaceChildren(h('pre', { class: 'log okbox' }, check ? 'nginx -t: конфигурация корректна, файл не менялся' : 'Применено: nginx -t пройден, nginx перезагружен')); } catch (e) { res.replaceChildren(h('pre', { class: 'log errbox' }, e.message)); } });
+    body.append(h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Пустое поле — директива удаляется из nginx.conf и действует значение по умолчанию. Прежняя версия nginx.conf сохраняется: на вкладке «nginx.conf» есть кнопка «Вернуть предыдущую».'), grid,
+      h('div', { class: 'row' }, h('button', { onclick: send(true) }, 'Проверить'), h('button', { class: 'primary', onclick: send(false) }, 'Сохранить и применить')), res));
+  } else if (tab === 'conf') {
+    const c = await api('GET', '/nginx/file?name=nginx.conf');
+    const files = (await api('GET', '/nginx/files')).files, hasBak = (files.find(f => f.name === 'nginx.conf') || {}).has_backup;
+    const put = (v, check) => api('PUT', '/nginx/file', { name: 'nginx.conf', content: v, check });
+    const ed = confEditor(c.content, { tall: true, onCheck: v => put(v, true), onSave: v => put(v, false),
+      extra: hasBak ? h('button', { title: 'Загрузить в редактор версию до последнего сохранения (сам файл не меняется, пока не нажмёте «Сохранить»)', onclick: guard(async () => { ed.set((await api('GET', '/nginx/file?name=nginx.conf&backup=1')).content); toast('Загружена предыдущая версия — нажмите «Сохранить», чтобы вернуть её'); }) }, 'Вернуть предыдущую') : null });
+    body.append(h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Главный файл /etc/nginx/nginx.conf. Перед применением проверяется nginx -t; при ошибке прежний файл остаётся на месте. Ctrl+S — сохранить.'), ed.el));
+  } else if (tab === 'files') {
+    const card = h('div', { class: 'card' });
+    const load = async () => {
+      const list = (await api('GET', '/nginx/files')).files.filter(f => f.group !== 'main');
+      const grp = g => list.filter(f => f.group === g);
+      const section = (g, title, note) => [h('h3', {}, title), h('p', { class: 'muted small' }, note), table(null, grp(g).map(f => h('tr', { 'data-file': f.name },
+        h('td', { class: 'mono' }, f.name.split('/')[1]), h('td', { class: 'muted small' }, fmtBytes(f.size)),
+        actionsCell(h('button', { class: 'sm primary', onclick: () => editFile(f.name) }, 'Изменить'),
+          h('button', { class: 'sm danger', onclick: () => confirmBox('Удалить ' + f.name + '? Копия сохранится рядом как .gsp-bak.', async () => { await api('DELETE', '/nginx/file?name=' + encodeURIComponent(f.name)); load(); }) }, 'Удалить')))), 'Файлов нет')];
+      card.replaceChildren(h('div', { class: 'row sp' }, h('h2', {}, 'Дополнительные файлы конфигурации'), h('button', { class: 'primary', onclick: createFile }, '+ Новый файл')),
+        ...section('conf.d', 'conf.d', 'Подключаются автоматически (*.conf) на уровне http: подходят для общих настроек, upstream, limit_req_zone, map.'),
+        ...section('snippets', 'snippets', 'Не подключаются сами — вставляйте в конфиг сайта строкой include snippets/имя;'));
+    };
+    const editFile = async name => {
+      const c = await api('GET', '/nginx/file?name=' + encodeURIComponent(name)), put = (v, check) => api('PUT', '/nginx/file', { name, content: v, check });
+      modal(name, confEditor(c.content, { tall: true, onCheck: v => put(v, true), onSave: async v => { await put(v, false); load(); } }).el, [{ label: 'Закрыть' }], true);
+    };
+    const createFile = () => {
+      const g = h('select', {}, h('option', { value: 'conf.d' }, 'conf.d (подключается автоматически)'), h('option', { value: 'snippets' }, 'snippets (подключать через include)'));
+      const nm = h('input', { placeholder: 'например: tuning' });
+      modal('Новый файл конфигурации', h('div', {}, field('Каталог', g), field('Имя', nm, 'Для conf.d расширение .conf добавится само')),
+        [{ label: 'Отмена' }, { label: 'Создать', primary: true, onclick: async () => {
+          let name = nm.value.trim(); if (g.value === 'conf.d' && !name.endsWith('.conf')) name += '.conf';
+          const full = g.value + '/' + name;
+          await api('PUT', '/nginx/file', { name: full, content: '# ' + name + '\n', check: false }); load(); editFile(full);
+        } }]);
+    };
+    body.append(card); await load();
+  } else {
+    const sites = await api('GET', '/sites');
+    body.append(h('div', { class: 'card' }, h('h2', {}, 'Конфигурация доменов'), h('p', { class: 'muted small' }, 'Каждый домен — отдельный файл. «Свои директивы» добавляют строки к сгенерированному конфигу, «Полный конфиг» — правка файла целиком.'),
+      table(['Домен', 'Режим', ''], sites.map(s => h('tr', { 'data-domain': s.domain }, h('td', {}, h('b', {}, s.domain)),
+        h('td', {}, s.raw_config ? badge('ручной конфиг', 'warn') : s.extra ? badge('свои директивы', 'ok') : badge('генерируется')),
+        actionsCell(h('button', { class: 'sm', disabled: !!s.raw_config, title: s.raw_config ? 'У сайта ручной конфиг — правьте его целиком' : '', onclick: () => siteForm(s, () => renderShell(), 'nginx') }, 'Свои директивы'),
+          h('button', { class: 'sm primary', onclick: guard(() => siteConfig(s, () => renderShell())) }, 'Полный конфиг')))), 'Сайтов пока нет')));
+  }
 }
 
 // ---------- Файлы ----------

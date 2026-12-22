@@ -32,18 +32,19 @@ import (
 )
 
 type App struct {
-	Cfg   *config.Config
-	Store *store.Store
-	Run   *execx.Runner
-	Jobs  *jobs.Manager
-	Nginx *nginx.Manager
-	PHP   *php.Manager
-	DB    *databases.Manager
-	PKI   *pki.PKI
-	Mon   *system.Monitor
-	Files *files.Manager
-	Upd   *update.Updater
-	UI    fs.FS
+	Cfg     *config.Config
+	Store   *store.Store
+	Run     *execx.Runner
+	Jobs    *jobs.Manager
+	Nginx   *nginx.Manager
+	PHP     *php.Manager
+	DB      *databases.Manager
+	PKI     *pki.PKI
+	Mon     *system.Monitor
+	procMon *system.ProcMonitor
+	Files   *files.Manager
+	Upd     *update.Updater
+	UI      fs.FS
 
 	cidrs []*net.IPNet
 
@@ -73,6 +74,7 @@ func New(cfg *config.Config, st *store.Store, ui fs.FS) (*App, error) {
 		DB:        &databases.Manager{Run: run, BackupDir: cfg.DataDir + "/backups"},
 		PKI:       pki.New(cfg.DataDir),
 		Mon:       system.NewMonitor(run, []string{"/", cfg.WWWRoot}),
+		procMon:   &system.ProcMonitor{},
 		Files:     files.New(cfg.FilesRoots),
 		Upd:       update.New(cfg.UpdateRepo, cfg.UpdateCheck),
 		attempts:  map[string]*attempt{},
@@ -361,6 +363,16 @@ func (a *App) Handler() http.Handler {
 	r("POST /api/nginx/install", lvlWrite, a.handleNginxInstall)
 	r("POST /api/nginx/test", lvlWrite, a.handleNginxTest)
 	r("POST /api/nginx/reload", lvlWrite, a.handleNginxReload)
+	r("GET /api/nginx/files", lvlAdmin, a.handleNginxFiles)
+	r("GET /api/nginx/file", lvlAdmin, a.handleNginxFileGet)
+	r("PUT /api/nginx/file", lvlAdmin, a.handleNginxFilePut)
+	r("DELETE /api/nginx/file", lvlAdmin, a.handleNginxFileDelete)
+	r("GET /api/nginx/settings", lvlAdmin, a.handleNginxSettingsGet)
+	r("PUT /api/nginx/settings", lvlAdmin, a.handleNginxSettingsPut)
+
+	r("GET /api/processes", lvlAdmin, a.handleProcesses)
+	r("POST /api/processes/{pid}/signal", lvlAdmin, a.handleProcSignal)
+	r("POST /api/processes/{pid}/nice", lvlAdmin, a.handleProcNice)
 
 	r("GET /api/php", lvlAny, a.handlePHPVersions)
 	r("POST /api/php/{ver}/install", lvlWrite, a.handlePHPInstall)

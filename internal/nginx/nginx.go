@@ -120,11 +120,29 @@ func Validate(s *store.Site, wwwRoot string) error {
 			return fmt.Errorf("код редиректа должен быть 301/302/307/308")
 		}
 	}
+	s.Extra = strings.TrimSpace(strings.ReplaceAll(s.Extra, "\r\n", "\n"))
+	if err := validateExtra(s.Extra); err != nil {
+		return err
+	}
 	if s.Root == "" && len(s.Proxies) == 0 && s.RawConfig == "" {
 		return fmt.Errorf("укажите корневую директорию или правило прокси")
 	}
 	if s.Protected && s.RawConfig != "" {
 		return fmt.Errorf("защита входом не работает с ручным конфигом: верните генерируемый конфиг или отключите защиту")
+	}
+	return nil
+}
+
+// validateExtra: свои директивы не должны выходить за пределы server-блока.
+func validateExtra(x string) error {
+	if len(x) > 16*1024 {
+		return fmt.Errorf("свои директивы nginx: не больше 16 КБ")
+	}
+	if strings.ContainsRune(x, 0) {
+		return fmt.Errorf("свои директивы nginx: недопустимый символ")
+	}
+	if depth, ok := braceDepth(x); !ok || depth != 0 {
+		return fmt.Errorf("свои директивы nginx: скобки { } не сбалансированы")
 	}
 	return nil
 }
@@ -187,6 +205,16 @@ func Render(s store.Site, tls *TLS, phpSock, logDir, gate string) string {
 		fmt.Fprintf(&l, "    error_log %s/%s.error.log;\n", logDir, s.Domain)
 		if s.Root != "" {
 			fmt.Fprintf(&l, "    root %s;\n    index index.php index.html index.htm;\n", s.Root)
+		}
+		if s.Extra != "" {
+			l.WriteString("\n    # свои директивы\n")
+			for _, line := range strings.Split(s.Extra, "\n") {
+				if strings.TrimSpace(line) == "" {
+					l.WriteString("\n")
+				} else {
+					l.WriteString("    " + strings.TrimRight(line, " \t") + "\n")
+				}
+			}
 		}
 		if s.Protected {
 			if gate == "" {
@@ -287,7 +315,16 @@ func (m *Manager) setLink(domain string, enabled bool) error {
 
 // Apply записывает конфиг, проверяет `nginx -t` и перезагружает nginx.
 // При ошибке проверки прежнее состояние восстанавливается, а изменения не применяются.
-func (m *Manager) Apply(ctx context.Context, s store.Site, tls *TLS, phpSock string) (rendered string, err error) {
+func (m *Manager) Apply(ctx context.Context, s store.Site, tls *TLS, phpSock string) (string, error) {
+	return m.apply(ctx, s, tls, phpSock, false)
+}
+
+// Check проверяет конфиг сайта через nginx -t и возвращает всё как было.
+func (m *Manager) Check(ctx context.Context, s store.Site, tls *TLS, phpSock string) (string, error) {
+	return m.apply(ctx, s, tls, phpSock, true)
+}
+
+func (m *Manager) apply(ctx context.Context, s store.Site, tls *TLS, phpSock string, checkOnly bool) (rendered string, err error) {
 	rendered = s.RawConfig
 	if rendered == "" {
 		rendered = Render(s, tls, phpSock, m.Cfg.NginxLogDir, GateAddr(m.Cfg.Listen))
@@ -306,14 +343,18 @@ func (m *Manager) Apply(ctx context.Context, s store.Site, tls *TLS, phpSock str
 	if err := m.setLink(s.Domain, s.Enabled); err != nil {
 		return rendered, err
 	}
-	if out, terr := m.Test(ctx); terr != nil {
+	out, terr := m.Test(ctx)
+	if terr != nil || checkOnly {
 		if oldErr == nil {
 			_ = os.WriteFile(cp, old, 0o644)
 		} else {
 			_ = os.Remove(cp)
 		}
 		_ = m.setLink(s.Domain, hadLink && oldErr == nil)
-		return rendered, fmt.Errorf("nginx -t: %s", out)
+		if terr != nil {
+			return rendered, fmt.Errorf("nginx -t: %s", out)
+		}
+		return rendered, nil
 	}
 	if rerr := m.Reload(ctx); rerr != nil {
 		return rendered, fmt.Errorf("конфиг применён, но перезагрузка nginx не удалась: %w", rerr)

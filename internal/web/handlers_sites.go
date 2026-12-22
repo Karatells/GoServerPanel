@@ -330,6 +330,18 @@ func (a *App) handleSiteConfigPut(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "у сайта нет ни корня, ни прокси — генерируемый конфиг был бы пустым")
 		return
 	}
+	if r.URL.Query().Get("check") == "1" {
+		sock := ""
+		if s.PHPVersion != "" {
+			sock = a.PHP.Socket(s.PHPVersion)
+		}
+		if _, err := a.Nginx.Check(r.Context(), s, a.siteTLS(s), sock); err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+		return
+	}
 	if _, err := a.applySite(r.Context(), s); err != nil {
 		fail(w, 400, err.Error())
 		return

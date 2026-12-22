@@ -48,7 +48,8 @@ type Site struct {
 	Redirects  []Redirect  `json:"redirects"`
 	Cache      bool        `json:"cache"`
 	MaxBody    string      `json:"max_body"`
-	RawConfig  string      `json:"raw_config"` // если не пусто — используется вместо сгенерированного
+	Extra      string      `json:"extra,omitempty"` // свои директивы nginx внутри server-блока
+	RawConfig  string      `json:"raw_config"`      // если не пусто — используется вместо сгенерированного
 	CMS        string      `json:"cms,omitempty"`
 	Protected  bool        `json:"protected"` // доступ только после входа (общие аккаунты SiteUsers)
 	Created    time.Time   `json:"created"`
