@@ -89,7 +89,7 @@ async function pageProcesses(main) {
     h('div', { class: 'row gap-b' }, q, toggle('Дерево', 'tree', 'Вложенность процессов (F5)'), toggle('Потоки ядра', 'kernel'),
       select('Группировка', P.group, [['', 'без групп'], ['unit', 'по службам'], ['user', 'по пользователям']], v => { P.group = v; save(); draw(); }),
       select('Интервал', P.every, [[1000, 'каждую 1 с'], [2000, 'каждые 2 с'], [5000, 'каждые 5 с']], v => { P.every = +v; save(); subscribe(); schedule(); })),
-    chipRow, bar, body);
+    chipRow, body, bar);
 
   const pctClass = v => v > 90 ? 'crit' : v > 70 ? 'hi' : '';
   const meter = (label, pct, text) => h('div', { class: 'meter' }, h('span', { class: 'ml' }, label), h('div', { class: 'bar' }, h('i', { class: pctClass(pct), style: 'width:' + Math.min(100, pct).toFixed(0) + '%' })), h('span', { class: 'mv' }, text));
