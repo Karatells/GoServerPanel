@@ -28,7 +28,10 @@ var (
 	hostPortRe = regexp.MustCompile(`^[A-Za-z0-9._\-]+(:\d{1,5})?$|^\[[0-9A-Fa-f:]+\](:\d{1,5})?$`)
 )
 
-type TLS struct{ Cert, Key string }
+type TLS struct {
+	Cert, Key     string
+	ClientCA, CRL string // для входа по клиентским сертификатам
+}
 
 type Manager struct {
 	Cfg *config.Config
@@ -150,6 +153,9 @@ func Validate(s *store.Site, wwwRoot string) error {
 	if err := validateOptions(s); err != nil {
 		return err
 	}
+	if err := validateSecurity(s); err != nil {
+		return err
+	}
 	if err := validateLocations(s, wwwRoot); err != nil {
 		return err
 	}
@@ -266,6 +272,11 @@ func render(s store.Site, tls *TLS, phpSock, logDir, gate, authFile string) stri
 			fmt.Fprintf(&l, "    root %s;\n    index %s;\n", s.Root, index)
 		}
 		l.WriteString(serverOptions(s, https, authFile))
+		l.WriteString(securityLines(s))
+		// без сертификатов для проверки посетителей сайт закрывается, а не открывается всем
+		if s.Options.ClientCA != "" && (tls == nil || tls.ClientCA == "") {
+			l.WriteString("    return 503; # вход по сертификату включён, но сертификаты недоступны\n")
+		}
 		l.WriteString(cacheSkip(s))
 		if s.Extra != "" {
 			l.WriteString("\n    # свои директивы\n")
@@ -304,18 +315,12 @@ func render(s store.Site, tls *TLS, phpSock, logDir, gate, authFile string) stri
 		// после запрета скрытых файлов, но раньше кэша статики и PHP: порядок regex важен
 		l.WriteString(renderLocations(s, https))
 		if s.Root != "" {
-			if s.Cache {
-				l.WriteString("\n    location ~* \\.(?:css|js|jpe?g|gif|png|svg|ico|webp|woff2?|ttf|eot)$ {\n        expires 30d;\n        access_log off;\n        add_header Cache-Control \"public\";\n")
-				for _, h := range append(headerLines(s, https), serverHeaders(s.Extra)...) {
-					l.WriteString("        " + h + "\n")
-				}
-				l.WriteString("    }\n")
-			}
+			l.WriteString(staticLocations(s, https))
 			if !rootProxied && !ownsRoot(s) {
 				l.WriteString(rootLocation(s))
 			}
 			if s.PHPVersion != "" {
-				fmt.Fprintf(&l, "\n    location ~ \\.php$ {\n        try_files $uri =404;\n        include fastcgi_params;\n        fastcgi_split_path_info ^(.+\\.php)(/.+)$;\n        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;\n        fastcgi_param PATH_INFO $fastcgi_path_info;\n        fastcgi_pass unix:%s;\n%s    }\n", phpSock, cacheDirectives(s, https))
+				fmt.Fprintf(&l, "\n    location ~ \\.php$ {\n        try_files $uri =404;\n        include fastcgi_params;\n        fastcgi_split_path_info ^(.+\\.php)(/.+)$;\n        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;\n        fastcgi_param PATH_INFO $fastcgi_path_info;\n        fastcgi_pass unix:%s;\n%s    }\n", phpSock, fcgiTuning(s.Options)+cacheDirectives(s, https))
 			}
 		}
 		return l.String()
@@ -336,7 +341,14 @@ func render(s store.Site, tls *TLS, phpSock, logDir, gate, authFile string) stri
 		}
 	}
 	if tls != nil {
-		ssl := fmt.Sprintf("    ssl_certificate %s;\n    ssl_certificate_key %s;\n    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_prefer_server_ciphers off;\n", tls.Cert, tls.Key)
+		ssl := fmt.Sprintf("    ssl_certificate %s;\n    ssl_certificate_key %s;\n    ssl_protocols %s;\n    ssl_prefer_server_ciphers off;\n", tls.Cert, tls.Key, protocols(s.Options))
+		if s.Options.ClientCA != "" && tls.ClientCA != "" {
+			verify := "on"
+			if s.Options.ClientOptional {
+				verify = "optional"
+			}
+			ssl += fmt.Sprintf("    ssl_client_certificate %s;\n    ssl_crl %s;\n    ssl_verify_client %s;\n", tls.ClientCA, tls.CRL, verify)
+		}
 		fmt.Fprintf(&b, "server {\n%s%s%s}\n", listenLines(s, true), ssl, body(true))
 		if extra != "" {
 			plain := s
@@ -437,7 +449,7 @@ func (m *Manager) TailLog(domain, kind string, n int) (string, error) {
 	if !DomainRe.MatchString(domain) || (kind != "access" && kind != "error") {
 		return "", fmt.Errorf("некорректные параметры")
 	}
-	if n <= 0 || n > 2000 {
+	if n <= 0 || n > 5000 {
 		n = 200
 	}
 	f, err := os.Open(filepath.Join(m.Cfg.NginxLogDir, domain+"."+kind+".log"))
@@ -452,7 +464,7 @@ func (m *Manager) TailLog(domain, kind string, n int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	const window = 512 * 1024
+	const window = 2 << 20
 	off := st.Size() - window
 	if off < 0 {
 		off = 0
@@ -466,4 +478,22 @@ func (m *Manager) TailLog(domain, kind string, n int) (string, error) {
 		lines = lines[len(lines)-n:]
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+func protocols(o store.SiteOptions) string {
+	if o.TLS13Only {
+		return "TLSv1.3"
+	}
+	return "TLSv1.2 TLSv1.3"
+}
+
+func fcgiTuning(o store.SiteOptions) string {
+	var b strings.Builder
+	if o.FcgiTimeout > 0 {
+		fmt.Fprintf(&b, "        fastcgi_read_timeout %ds;\n        fastcgi_send_timeout %ds;\n", o.FcgiTimeout, o.FcgiTimeout)
+	}
+	if o.FcgiBigBuffers {
+		b.WriteString("        fastcgi_buffers 16 32k;\n        fastcgi_buffer_size 64k;\n        fastcgi_busy_buffers_size 128k;\n")
+	}
+	return b.String()
 }

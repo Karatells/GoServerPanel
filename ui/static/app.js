@@ -32,8 +32,21 @@ async function api(method, path, body) {
   let data = null;
   try { data = await r.json(); } catch (e) { /* не JSON */ }
   if (r.status === 401 && path !== '/login') { ME = null; renderLogin(); throw new Error('требуется вход'); }
+  if (r.status === 403 && data && data.need_elevate && await askElevate(data)) return api(method, path, body);
   if (!r.ok) { const err = new Error((data && data.error) || ('HTTP ' + r.status)); err.data = data; throw err; }
   return data;
+}
+
+function askElevate(data) {
+  return new Promise(resolve => {
+    const pass = h('input', { type: 'password', autocomplete: 'current-password', 'aria-label': 'Пароль' });
+    const code = h('input', { inputmode: 'numeric', autocomplete: 'one-time-code', 'aria-label': 'Код 2FA' });
+    let done = false;
+    const m = modal('Подтверждение паролем', h('div', {}, h('p', { class: 'wrap' }, data.error), field('Ваш пароль', pass), data.need_totp ? field('Код 2FA', code) : null),
+      [{ label: 'Отмена' }, { label: 'Подтвердить', primary: true, onclick: async () => { await api('POST', '/elevate', { password: pass.value, totp: code.value }); done = true; resolve(true); } }]);
+    const remove = m.el.remove.bind(m.el);
+    m.el.remove = () => { remove(); if (!done) resolve(false); };
+  });
 }
 
 function toast(msg, isErr) {
@@ -438,7 +451,8 @@ const siteURL = s => (s.cert_id ? 'https://' : 'http://') + s.domain + '/';
 async function pageSites(main) {
   const banner = h('div'), grid = h('div', { class: 'grid sites' });
   const search = h('input', { type: 'search', class: 'filter', placeholder: 'Найти сайт…', 'aria-label': 'Найти сайт' });
-  let sites = [];
+  let sites = [], certs = {};
+  const expiry = s => { const c = certs[s.cert_id]; if (!c) return null; const days = Math.floor((new Date(c.not_after) - Date.now()) / 86400000); return days > 30 ? null : badge(days < 0 ? 'сертификат истёк' : `сертификат: ${days} дн.`, days < 0 ? 'err' : 'warn'); };
   api('GET', '/nginx').then(n => {
     if (n.installed) return;
     banner.replaceChildren(h('div', { class: 'banner' }, h('div', {}, h('b', {}, 'nginx не установлен'), h('div', { class: 'muted small' }, 'Без него сайты не будут обслуживаться. Установка займёт около минуты.')),
@@ -463,6 +477,7 @@ async function pageSites(main) {
         s.php_version ? badge('PHP ' + s.php_version) : null,
         s.proxies?.length ? badge('proxy') : null,
         s.cert_id ? badge(s.force_https ? 'только HTTPS' : 'HTTPS', 'ok') : badge('HTTP'),
+        expiry(s), s.options?.client_ca ? badge('mTLS', 'warn') : null,
         s.protected ? badge('🔒 вход', 'warn', 'Доступ только после входа') : null,
         s.raw_config ? badge('ручной конфиг', 'warn') : null,
         s.cms ? badge(s.cms) : null),
@@ -475,7 +490,7 @@ async function pageSites(main) {
         isAdmin() ? h('button', { class: 'sm danger push', onclick: () => confirmSiteDelete(s) }, 'Удалить') : null))));
     if (!list.length) grid.replaceChildren(sites.length ? h('div', { class: 'muted' }, 'Ничего не найдено') : empty('globe', 'Сайтов пока нет', 'Добавьте домен или установите CMS.'));
   };
-  const load = async () => { sites = await api('GET', '/sites'); draw(); };
+  const load = async () => { sites = await api('GET', '/sites'); try { certs = Object.fromEntries((await api('GET', '/pki')).certs.map(c => [c.serial, c])); } catch (e) { /* сроки не критичны */ } draw(); };
   search.addEventListener('input', draw);
   await load();
 }
@@ -525,23 +540,47 @@ function siteOptions(o) {
     for (const c of r.config.caches || []) if (c.kind === 'fastcgi' && c.name !== fc.zone) zoneSel.append(h('option', { value: c.name }, c.name));
     for (const f of r.config.log_formats || []) if (o.access_log !== 'format:' + f.name) logSel().append(h('option', { value: 'format:' + f.name }, 'свой: ' + f.name));
   }).catch(() => { });
+  const tls13 = check('Только TLS 1.3 (старые клиенты не подключатся)', o.tls13_only), http3 = check('HTTP/3 (нужна сборка nginx с модулем http_v3 и открытый UDP-порт 443)', o.http3);
+  const clientCA = h('select', { 'aria-label': 'Вход по сертификату' }, h('option', { value: '' }, 'не требуется'), o.client_ca ? h('option', { value: o.client_ca, selected: true }, 'CA ' + o.client_ca) : null);
+  api('GET', '/pki').then(d => { for (const c of d.cas) { const old = [...clientCA.options].find(x => x.value === c.id); if (old) old.textContent = c.name; else clientCA.append(h('option', { value: c.id }, c.name)); } }).catch(() => { });
+  const clientOpt = check('Сертификат необязателен (проверять в своих директивах через $ssl_client_verify)', o.client_optional);
+  const noLinks = check('Не следовать по символическим ссылкам на чужие файлы', o.no_symlinks);
+  const methodBoxes = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'].map(m => [m, check(m, (o.methods || []).includes(m))]);
+  const hot = check('Не отдавать картинки и видео чужим сайтам (хотлинки)', o.hotlink_protect), hotAllow = area(o.hotlink_allow, '*.example.org — кому всё же можно');
+  const csp = h('input', { value: o.csp || '', placeholder: "default-src 'self'; img-src 'self' data:", 'aria-label': 'Content-Security-Policy' });
+  const cspRO = check('Только сообщать о нарушениях (Report-Only), ничего не блокировать', o.csp_report_only);
+  const rules = JSON.parse(JSON.stringify(o.static_rules || [])), ruleBox = h('div');
+  const drawRules = () => ruleBox.replaceChildren(...rules.map((x, i) => h('div', { class: 'row gap-b' },
+    h('input', { value: x.ext, class: 'grow', placeholder: 'jpg png webp', 'aria-label': 'Расширения', oninput: e => x.ext = e.target.value }),
+    h('input', { value: x.expires, class: 'w-s', placeholder: '30d', 'aria-label': 'Срок', oninput: e => x.expires = e.target.value.trim() }),
+    h('button', { class: 'sm danger', onclick: () => { rules.splice(i, 1); drawRules(); } }, '✕'))));
+  drawRules();
+  const fcgiTime = num(o.fcgi_timeout, '60'), bigBuf = check('Большие буферы ответов PHP (при «upstream sent too big header»)', o.fcgi_big_buffers);
   const poolBox = h('div', {}, field('Процессов PHP не больше', children), field('Память на запрос', memory), field('Время выполнения, с', exec), field('Размер загружаемого файла', upload), errs.el);
   const syncPool = () => { poolBox.style.display = own.get() ? '' : 'none'; };
   own.input.addEventListener('change', syncPool); syncPool();
   return {
     php: h('div', {}, h('p', { class: 'muted small' }, 'По умолчанию все сайты одной версии PHP используют общий пул. Отдельный пул даёт сайту свои лимиты, свой каталог сессий и запрещает скриптам читать чужие сайты (open_basedir). Процессы запускаются только при запросах и работают от того же пользователя веб-сервера.'), own.el, poolBox,
-      h('h3', {}, 'Кэш ответов PHP'), h('p', { class: 'muted small' }, 'Зоны кэша создаются в «Веб-сервер → Upstream, кэш, зоны». POST-запросы и запросы с Authorization не кэшируются никогда.'), field('Зона', zoneSel), field('Хранить', zoneValid), field('Не кэшировать при cookie', skipCookies), field('Не кэшировать пути', skipPaths)),
+      h('h3', {}, 'Кэш ответов PHP'), h('p', { class: 'muted small' }, 'Зоны кэша создаются в «Веб-сервер → Upstream, кэш, зоны». POST-запросы и запросы с Authorization не кэшируются никогда.'), field('Зона', zoneSel), field('Хранить', zoneValid), field('Не кэшировать при cookie', skipCookies), field('Не кэшировать пути', skipPaths),
+      h('h3', {}, 'Долгие запросы и большие ответы'), field('Сколько ждать ответа PHP, с', fcgiTime), bigBuf.el),
     main: h('div', {}, ipv6.el, def.el, canon.el, maint.el, field('Адреса без режима обслуживания', maintAllow), field('Журнал запросов', logFmt), logBuf.el),
-    secure: h('div', {}, field('HSTS', hsts, 'Браузер запомнит, что сайт доступен только по HTTPS, на весь срок. Отменить это на стороне посетителя нельзя.'), hstsSub.el),
-    files: h('div', {}, field('Обработка адресов (try_files)', tryf), field('Индексные файлы', index), autoindex.el, field('Страница 404', p404, 'Путь внутри сайта'), field('Страница ошибок 500/502/504', p50)),
+    secure: h('div', {}, field('HSTS', hsts, 'Браузер запомнит, что сайт доступен только по HTTPS, на весь срок. Отменить это на стороне посетителя нельзя.'), hstsSub.el, tls13.el, http3.el,
+      h('h3', {}, 'Вход по клиентскому сертификату (mTLS)'), field('Пускать только с сертификатом от', clientCA, 'Сертификаты посетителей выпускаются в разделе «SSL». Нужны сертификат сайта и перенаправление на HTTPS.'), clientOpt.el),
+    files: h('div', {}, field('Обработка адресов (try_files)', tryf), field('Индексные файлы', index), autoindex.el,
+      h('h3', {}, 'Кэш в браузере по типам файлов'), h('p', { class: 'muted small' }, 'Свои сроки для отдельных расширений; остальная статика следует галочке «Кэшировать статику».'), ruleBox, h('button', { class: 'sm gap-b', onclick: () => { rules.push({ ext: '', expires: '30d' }); drawRules(); } }, '+ правило кэша'), noLinks.el, field('Страница 404', p404, 'Путь внутри сайта'), field('Страница ошибок 500/502/504', p50)),
     access: h('div', {}, field('Разрешить только этим адресам', allow), field('Запретить адресам', deny),
       h('h3', {}, 'Вход по паролю (Basic Auth)'), uBox, h('button', { class: 'sm', onclick: () => { users.push({ name: '', saved: false }); drawU(); } }, '+ пользователь'),
+      h('h3', {}, 'Разрешённые методы'), h('p', { class: 'muted small' }, 'Ничего не отмечено — разрешены все.'), h('div', { class: 'row' }, methodBoxes.map(x => x[1].el)),
+      h('h3', {}, 'Хотлинки'), hot.el, field('Разрешённые домены', hotAllow),
       h('h3', {}, 'Лимиты с одного IP'), field('Запросов в секунду', rate), field('Всплеск запросов', burst), field('Одновременных соединений', conn)),
-    headers: h('div', {}, sec.el, h('h3', {}, 'Свои заголовки'), hBox, h('button', { class: 'sm', onclick: () => { headers.push({ name: '', value: '' }); drawH(); } }, '+ заголовок'), field('CORS: каким сайтам разрешены запросы', cors)),
+    headers: h('div', {}, sec.el, h('h3', {}, 'Свои заголовки'), hBox, h('button', { class: 'sm', onclick: () => { headers.push({ name: '', value: '' }); drawH(); } }, '+ заголовок'), field('CORS: каким сайтам разрешены запросы', cors), h('h3', {}, 'Content-Security-Policy'), field('Политика', csp), cspRO.el),
     values: () => ({ access_log: logFmt.value, log_buffer: logBuf.get(), ipv6: ipv6.get(), default_server: def.get(), canonical_host: canon.get(), maintenance: maint.get(), maintenance_allow: lines(maintAllow),
       hsts: +hsts.value, hsts_subdomains: hstsSub.get(), try_files: tryf.value, index: lines(index), autoindex: autoindex.get(), page_404: p404.value.trim(), page_50x: p50.value.trim(),
       allow: lines(allow), deny: lines(deny), auth_users: users.map(u => ({ name: u.name, password: u.password || '' })), rate_limit: +rate.value || 0, rate_burst: +burst.value || 0, conn_limit: +conn.value || 0,
       security_headers: sec.get(), headers, cors_origins: lines(cors),
+      tls13_only: tls13.get(), http3: http3.get(), client_ca: clientCA.value, client_optional: clientOpt.get(), no_symlinks: noLinks.get(),
+      methods: methodBoxes.filter(x => x[1].get()).map(x => x[0]), hotlink_protect: hot.get(), hotlink_allow: lines(hotAllow), csp: csp.value.trim(), csp_report_only: cspRO.get(),
+      static_rules: rules.filter(x => x.ext.trim()), fcgi_timeout: +fcgiTime.value || 0, fcgi_big_buffers: bigBuf.get(),
       fcgi_cache: { zone: zoneSel.value, valid: zoneValid.value.trim(), skip_cookies: lines(skipCookies), skip_paths: lines(skipPaths) },
       php_pool: { enabled: own.get(), max_children: +children.value || 0, memory_limit: memory.value.trim(), max_execution: +exec.value || 0, upload_max: upload.value.trim(), display_errors: errs.get() } }),
   };
@@ -574,6 +613,7 @@ function proxyRule(p, remove) {
     h('details', { class: 'section' }, h('summary', {}, 'Дополнительно'),
       flag('strip_prefix', 'Убирать путь правила из адреса (/api/x → /x)'), flag('no_buffering', 'Без буферизации (SSE, потоковые ответы)'), flag('verify_tls', 'Проверять сертификат upstream (https)'),
       h('div', { class: 'grid' }, field('Соединение, с', num('connect_timeout', '60')), field('Чтение, с', num('read_timeout', '60')), field('Отправка, с', num('send_timeout', '60')), field('Keepalive-соединений', num('keepalive', 'выключено')),
+        h('label', { class: 'c' }, h('input', { type: 'checkbox', checked: p.retry, onchange: e => p.retry = e.target.checked }), 'При 502–504 пробовать следующий сервер'),
         field('Зона кэша (proxy)', h('input', { value: p.cache_zone || '', placeholder: 'без кэша', oninput: e => p.cache_zone = e.target.value.trim() })), field('Хранить в кэше', h('input', { value: p.cache_valid || '', placeholder: '10m', oninput: e => p.cache_valid = e.target.value.trim() }))),
       h('h3', {}, 'Заголовки к upstream'), h('p', { class: 'muted small' }, 'Host, X-Real-IP и X-Forwarded-* передаются сами; заголовок с тем же именем заменяет стандартный.'), hBox,
       h('button', { class: 'sm', onclick: () => { p.headers.push({ name: '', value: '' }); drawH(); } }, '+ заголовок')));
@@ -642,10 +682,10 @@ function redirectImport(list, redraw) {
 
 // Копия настроек для нового домена: всё, что привязано к старому, убирается.
 function siteTemplate(s) {
-  const { id, created, cms, enabled, raw_config, ...rest } = JSON.parse(JSON.stringify(s));
+  const { id, created, cms, enabled, raw_config, version, ...rest } = JSON.parse(JSON.stringify(s));
   const options = rest.options || {};
   delete options.default_server; delete options.auth_users; delete options.canonical_host;
-  return { ...rest, domain: '', aliases: [], root: '', cert_id: '', force_https: false, options: { ...options, hsts: 0 } };
+  return { ...rest, domain: '', aliases: [], root: '', cert_id: '', force_https: false, options: { ...options, hsts: 0, client_ca: '' } };
 }
 
 function exportSite(s) {
@@ -666,6 +706,30 @@ function importSite(done) {
   return h('span', {}, h('button', { onclick: () => input.click() }, 'Импорт'), input);
 }
 
+// Готовые настройки для распространённых приложений: заполняют форму, всё можно поправить.
+const deny = (match, path) => ({ match, path, action: 'deny' });
+const APP_TEMPLATES = {
+  wordpress: { label: 'WordPress', php: true, max_body: '64m', options: { try_files: 'front', locations: [deny('=', '/xmlrpc.php'), deny('~*', '/(uploads|files)/.*[.]php$')], fcgi_cache: { skip_cookies: ['wordpress_logged_in', 'comment_author', 'woocommerce_items_in_cart'], skip_paths: ['/wp-admin', '/wp-login.php', '/cart', '/checkout'] } } },
+  laravel: { label: 'Laravel', php: true, max_body: '64m', root: '/public', options: { try_files: 'front' } },
+  bitrix: { label: '1С-Битрикс', php: true, max_body: '256m', options: { fcgi_timeout: 300, fcgi_big_buffers: true, index: ['index.php', 'index.html'], locations: [{ match: '', path: '/', action: 'custom', extra: 'try_files $uri $uri/ /bitrix/urlrewrite.php$is_args$args;' }, deny('^~', '/bitrix/modules'), deny('^~', '/bitrix/php_interface'), deny('~*', '^/upload/.*[.]php$')] } },
+  spa: { label: 'Одностраничное приложение (SPA)', options: { try_files: 'spa' } },
+};
+
+function appTemplate(current, done) {
+  const sel = h('select', { 'aria-label': 'Шаблон приложения' }, h('option', { value: '' }, 'без шаблона'), Object.entries(APP_TEMPLATES).map(([k, t]) => h('option', { value: k }, t.label)));
+  sel.addEventListener('change', guard(async () => {
+    const t = APP_TEMPLATES[sel.value];
+    if (!t) return;
+    const s = current();
+    let php = s.php_version;
+    if (t.php && !php) php = (await api('GET', '/php')).filter(v => v.installed).map(v => v.version).pop() || '';
+    if (t.root && !s.domain.trim()) { sel.value = ''; return toast('Сначала укажите домен', true); }
+    const root = t.root && !s.root ? `/var/www/${s.domain.trim()}/public_html${t.root}` : s.root;
+    done({ ...s, php_version: php, root, max_body: t.max_body || s.max_body, options: { ...s.options, ...JSON.parse(JSON.stringify(t.options)) } });
+  }));
+  return field('Шаблон приложения', sel, 'Заполняет настройки формы. Сохраняется только после кнопки «Сохранить».');
+}
+
 async function siteForm(s, done, startTab) {
   const isNew = !s || !s.id;
   s = s || { domain: '', aliases: [], root: '', php_version: '', force_https: false, cert_id: '', proxies: [], redirects: [], cache: true, max_body: '64m' };
@@ -675,7 +739,7 @@ async function siteForm(s, done, startTab) {
   const aliases = h('input', { value: (s.aliases || []).join(', '), placeholder: 'www.example.com, …', name: 'aliases' });
   const root = h('input', { value: s.root, placeholder: 'пусто = /var/www/<домен>/public_html', name: 'root' });
   const phpSel = h('select', { name: 'php' }, h('option', { value: '' }, 'без PHP'), php.filter(v => v.installed || v.version === s.php_version).map(v => h('option', { value: v.version, selected: v.version === s.php_version }, 'PHP ' + v.version + (v.installed ? '' : ' (не установлен)'))));
-  const certs = (pki.certs || []).filter(c => !c.revoked);
+  const certs = (pki.certs || []).filter(c => !c.revoked && c.kind !== 'client');
   const certSel = h('select', { name: 'cert' }, h('option', { value: '' }, 'без HTTPS'), certs.map(c => h('option', { value: c.serial, selected: c.serial === s.cert_id }, c.domain + ' (до ' + new Date(c.not_after).toLocaleDateString('ru-RU') + ')')));
   const force = check('Перенаправлять HTTP → HTTPS', s.force_https);
   const cache = check('Кэшировать статику (30 дней)', s.cache);
@@ -709,7 +773,7 @@ async function siteForm(s, done, startTab) {
     nginx: h('div', {}, h('p', { class: 'muted small' }, 'Директивы вставляются в server-блок сайта (и в HTTP-, и в HTTPS-вариант), остальные настройки сохраняются. Перед применением выполняется nginx -t; при ошибке ничего не меняется.'),
       h('div', { class: 'row gap-b' }, SNIPPETS.map(([l, t]) => h('button', { class: 'sm', title: 'Добавить в конец', onclick: () => { extra.value = (extra.value.trim() ? extra.value.replace(/\s*$/, '\n\n') : '') + t + '\n'; extra.focus(); } }, '+ ' + l))),
       extra, h('div', { class: 'row gap-t' }, h('button', { class: 'sm', onclick: () => { if (s.id) siteConfig(s, done); else toast('Сначала сохраните сайт', true); }, title: 'Полный конфиг файлом' }, 'Открыть полный конфиг…'))),
-    main: h('div', {}, field('Домен', domain), field('Алиасы', aliases), field('Корневая директория', root),
+    main: h('div', {}, isNew ? appTemplate(() => collect(), next => reopen(next)) : null, field('Домен', domain), field('Алиасы', aliases), field('Корневая директория', root),
       field('Версия PHP', phpSel, 'Показаны установленные версии. Другие — в разделе «PHP».'), field('Максимальный размер запроса', maxBody), cache.el, opt.main),
     secure: h('div', {}, field('Сертификат', certSel, 'Выпускаются в разделе «SSL».'), force.el, opt.secure, prot.el, protNote),
     routes: h('div', {}, h('h3', {}, 'Reverse proxy'), h('p', { class: 'muted small' }, 'Несколько адресов через запятую — балансировка. После адреса можно указать параметры: http://10.0.0.1:80 weight=3, http://10.0.0.2:80 backup.'), pBox, h('button', { class: 'sm', onclick: () => { proxies.push({ path: '/', upstreams: [], websocket: false, balance: 'round_robin' }); drawP(); } }, '+ правило прокси'),
@@ -731,7 +795,7 @@ async function siteForm(s, done, startTab) {
         r.diff.length ? diffLines(r.diff) : h('p', { class: 'muted small' }, 'Конфиг сайта не изменится.'));
     } catch (e) { preview.replaceChildren(h('pre', { class: 'log errbox' }, e.message)); }
   }) }, 'Проверить и показать изменения'), preview, urlTester(() => api('PUT', '/sites/' + s.id + '?check=1', collect()).then(r => r.config), (s.cert_id ? 'https://' : 'http://') + s.domain + '/'));
-  modal(isNew ? 'Новый сайт' : 'Сайт ' + s.domain, h('div', {},
+  const m = modal(isNew ? 'Новый сайт' : 'Сайт ' + s.domain, h('div', {},
     s.raw_config ? h('div', { class: 'banner' }, 'У сайта ручной конфиг nginx: настройки из этой формы не изменят его. Вернуть генерируемый можно через «Конфиг».') : null, tabs, body, checkBtn),
     [{ label: 'Отмена' }, {
       label: 'Сохранить', primary: true, onclick: async () => {
@@ -742,6 +806,7 @@ async function siteForm(s, done, startTab) {
         checkPending();
       }
     }], true);
+  function reopen(next) { m.el.remove(); siteForm(next, done, 'main'); }
 }
 
 async function siteConfig(s, done) {
@@ -755,12 +820,48 @@ async function siteConfig(s, done) {
     isAdmin() ? ed.el : h('pre', { class: 'log' }, c.config)), [{ label: 'Закрыть' }], true);
 }
 
+// Разбор строки журнала доступа: обычный (combined) или JSON.
+function parseLogLine(line) {
+  if (line[0] === '{') { try { const j = JSON.parse(line); return { ip: j.ip || j.remote_addr, uri: j.uri || j.request_uri || (j.request || '').split(' ')[1], status: +j.status }; } catch (e) { return null; } }
+  const m = /^(\S+) \S+ \S+ \[[^\]]*\] "(?:\S+ )?([^" ]*)[^"]*" (\d{3}) /.exec(line);
+  return m ? { ip: m[1], uri: m[2], status: +m[3] } : null;
+}
+
+function logSummary(lines) {
+  const count = { status: new Map(), uri: new Map(), ip: new Map() };
+  let parsed = 0;
+  for (const l of lines) {
+    const e = parseLogLine(l);
+    if (!e) continue;
+    parsed++;
+    for (const [k, v] of [['status', e.status], ['uri', (e.uri || '').split('?')[0]], ['ip', e.ip]]) if (v) count[k].set(v, (count[k].get(v) || 0) + 1);
+  }
+  const top = (title, map) => h('div', {}, h('h3', {}, title), h('table', { class: 'kv' }, h('tbody', {}, [...map].sort((a, b) => b[1] - a[1]).slice(0, 10).map(([k, n]) => h('tr', {}, h('td', { class: 'mono wrap' }, String(k)), h('td', {}, String(n)))))));
+  return parsed ? h('div', {}, h('p', { class: 'muted small' }, `Разобрано строк: ${parsed}`), h('div', { class: 'grid' }, top('Коды ответа', count.status), top('Адреса страниц', count.uri), top('Посетители (IP)', count.ip)))
+    : h('p', { class: 'muted' }, 'Нет строк в обычном или JSON-формате.');
+}
+
 async function siteLogs(s) {
-  let kind = 'access';
-  const pre = h('pre', { class: 'log' }), tabs = h('div');
-  const refresh = guard(async () => { const r = await api('GET', `/sites/${s.id}/logs?kind=${kind}&n=300`); pre.textContent = r.log || '(пусто)'; pre.scrollTop = pre.scrollHeight; });
-  const pick = k => { kind = k; tabs.replaceChildren(segmented([['access', 'access.log'], ['error', 'error.log']], k, pick)); refresh(); };
-  modal('Логи: ' + s.domain, h('div', {}, h('div', { class: 'row sp' }, tabs, h('button', { class: 'sm', onclick: refresh }, 'Обновить')), pre), [{ label: 'Закрыть' }], true);
+  let kind = 'access', view = 'lines', lines = [], timer;
+  const pre = h('pre', { class: 'log' }), sum = h('div'), tabs = h('div'), views = h('div');
+  const filter = h('input', { type: 'search', class: 'filter', placeholder: 'Фильтр: часть строки, например 404 или /api', 'aria-label': 'Фильтр журнала' });
+  const auto = check('Обновлять каждые 3 с', false);
+  const draw = () => {
+    const q = filter.value.toLowerCase(), list = q ? lines.filter(l => l.toLowerCase().includes(q)) : lines;
+    pre.style.display = view === 'lines' ? '' : 'none';
+    sum.replaceChildren(view === 'lines' ? '' : logSummary(list));
+    if (view !== 'lines') return;
+    const bottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+    pre.textContent = list.slice(-500).join('\n') || '(пусто)';
+    if (bottom) pre.scrollTop = pre.scrollHeight;
+  };
+  const refresh = guard(async () => { const r = await api('GET', `/sites/${s.id}/logs?kind=${kind}&n=5000`); lines = r.log ? r.log.split('\n') : []; draw(); });
+  const pick = k => { kind = k; if (k === 'error') pickView('lines'); tabs.replaceChildren(segmented([['access', 'access.log'], ['error', 'error.log']], k, pick)); refresh().then(() => { pre.scrollTop = pre.scrollHeight; }); };
+  const pickView = v => { view = v; views.replaceChildren(segmented([['lines', 'Строки'], ['top', 'Сводка']], v, pickView)); draw(); };
+  filter.addEventListener('input', draw);
+  auto.input.addEventListener('change', () => { clearInterval(timer); if (auto.get()) timer = setInterval(() => { if (!pre.isConnected) return clearInterval(timer); if (!document.hidden) refresh(); }, 3000); });
+  modal('Логи: ' + s.domain, h('div', {}, h('div', { class: 'row sp' }, tabs, views, h('button', { class: 'sm', onclick: refresh }, 'Обновить')), filter, auto.el, sum, pre), [{ label: 'Закрыть' }], true);
+  pickView('lines');
   pick('access');
 }
 
@@ -918,9 +1019,11 @@ async function pagePKI(main) {
   async function load() {
     const d = await api('GET', '/pki');
     cas = d.cas;
-    const caName = id => (d.cas.find(c => c.id === id) || { name: id }).name;
+    const caName = id => id === 'external' ? 'загружен' : (d.cas.find(c => c.id === id) || { name: id }).name;
     const head = pageHead('SSL / PKI', 'Свои корневые сертификаты и сертификаты для сайтов',
       isAdmin() ? h('button', { onclick: importCA }, 'Загрузить свой CA') : null,
+      isAdmin() ? h('button', { onclick: importCert }, 'Загрузить сертификат') : null,
+      isAdmin() && d.cas.length ? h('button', { onclick: issueClient }, '+ Клиентский') : null,
       isAdmin() ? h('button', { onclick: createCA }, '+ Создать CA') : null,
       isAdmin() && d.cas.length ? h('button', { class: 'primary', onclick: issue }, '+ Выпустить сертификат') : null);
     const caCards = d.cas.length ?
@@ -935,12 +1038,38 @@ async function pagePKI(main) {
         isAdmin() ? h('button', { class: 'primary', onclick: createCA }, 'Создать Root CA') : null);
     const certs = h('div', { class: 'card' }, h('h2', {}, 'Выпущенные сертификаты'),
       table(['Домен', 'SAN', 'CA', 'До', 'Статус', ''], d.certs.map(c => h('tr', {},
-        h('td', {}, h('b', {}, c.domain)), h('td', { class: 'small muted' }, (c.sans || []).join(', ')), h('td', { class: 'small' }, caName(c.ca_id)), h('td', {}, new Date(c.not_after).toLocaleDateString('ru-RU')),
-        h('td', {}, badge(c.revoked ? 'отозван' : 'действует', c.revoked ? 'err' : 'ok')),
+        h('td', {}, h('b', {}, c.domain), c.kind === 'client' ? h('div', { class: 'muted small' }, 'клиентский') : null), h('td', { class: 'small muted' }, (c.sans || []).join(', ')), h('td', { class: 'small' }, caName(c.ca_id)), h('td', {}, new Date(c.not_after).toLocaleDateString('ru-RU')),
+        h('td', {}, c.revoked ? badge('отозван', 'err') : certBadge(c)),
         actionsCell(dl(`/api/pki/certs/${c.serial}/download`, 'PEM'),
-          c.revoked || !isAdmin() ? null : h('button', { class: 'sm', onclick: () => confirmBox('Отозвать сертификат ' + c.domain + '? Он будет снят с сайтов.', async () => { await api('POST', `/pki/certs/${c.serial}/revoke`); load(); }, 'Отозвать') }, 'Отозвать'),
+          c.kind === 'client' && !c.revoked && isAdmin() ? h('button', { class: 'sm', onclick: () => bundle(c) }, 'С ключом…') : null,
+          c.revoked || c.ca_id === 'external' || !isAdmin() ? null : h('button', { class: 'sm', onclick: () => confirmBox('Отозвать сертификат ' + c.domain + '? Он будет снят с сайтов.', async () => { await api('POST', `/pki/certs/${c.serial}/revoke`); load(); }, 'Отозвать') }, 'Отозвать'),
           isAdmin() ? h('button', { class: 'sm danger', onclick: () => confirmBox('Удалить сертификат ' + c.domain + '?', async () => { await api('DELETE', `/pki/certs/${c.serial}`); load(); }) }, 'Удалить') : null))), 'Сертификатов нет'));
     body.replaceChildren(head, caCards, d.cas.length ? certs : '');
+  }
+  function importCert() {
+    const cert = h('textarea', { spellcheck: 'false', placeholder: '-----BEGIN CERTIFICATE-----', class: 'short', 'aria-label': 'Сертификат' });
+    const key = h('textarea', { spellcheck: 'false', placeholder: '-----BEGIN PRIVATE KEY-----', class: 'short', 'aria-label': 'Ключ' });
+    const pick = target => h('input', { type: 'file', accept: '.pem,.crt,.cer,.key', onchange: async e => { const f = e.target.files[0]; if (f) target.value = await f.text(); } });
+    modal('Загрузка готового сертификата', h('div', {}, h('p', { class: 'muted small' }, 'Сертификат сайта вместе с промежуточными (fullchain) и его ключ без пароля, в формате PEM. Продлевать загруженный сертификат панель не умеет — только напомнит о сроке.'),
+      h('label', { class: 'f' }, h('span', {}, 'Сертификат и цепочка'), cert, pick(cert)), h('label', { class: 'f' }, h('span', {}, 'Закрытый ключ'), key, pick(key))),
+      [{ label: 'Отмена' }, { label: 'Загрузить', primary: true, onclick: async () => { await api('POST', '/pki/import', { cert: cert.value, key: key.value }); load(); toast('Сертификат добавлен'); } }], true);
+  }
+  function issueClient() {
+    const ca = h('select', {}, cas.filter(c => !c.expired).map(c => h('option', { value: c.id }, c.name)));
+    const name = h('input', { placeholder: 'Иван Петров, ноутбук', name: 'owner' }), days = h('input', { value: '365', type: 'number' });
+    modal('Клиентский сертификат', h('div', {}, h('p', { class: 'muted small' }, 'С ним посетитель входит на сайты, где включён mTLS для этого CA.'), field('Корневой сертификат (CA)', ca), field('Кому выдаётся', name), field('Срок, дней', days)),
+      [{ label: 'Отмена' }, { label: 'Выпустить', primary: true, onclick: async () => { await api('POST', '/pki/client', { ca_id: ca.value, name: name.value, days: +days.value }); load(); toast('Выпущен. Скачайте его кнопкой «С ключом…».'); } }]);
+  }
+  function bundle(c) {
+    const pass = h('input', { type: 'password', autocomplete: 'new-password', 'aria-label': 'Пароль файла' });
+    const get = format => async () => {
+      const r = await api('POST', `/pki/certs/${c.serial}/bundle`, { password: pass.value, format });
+      const bytes = Uint8Array.from(atob(r.data), x => x.charCodeAt(0));
+      const a = h('a', { href: URL.createObjectURL(new Blob([bytes])), download: c.serial.slice(0, 12) + (format === 'pem' ? '.pem' : '.p12') });
+      a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    };
+    modal('Сертификат с ключом: ' + c.domain, h('div', {}, h('p', { class: 'muted small' }, 'Этот файл даёт вход на сайт: передавайте его только владельцу. Для браузера и телефона нужен .p12 с паролем.'), field('Пароль для .p12', pass)),
+      [{ label: 'Отмена' }, { label: 'PEM без пароля', onclick: get('pem') }, { label: 'Скачать .p12', primary: true, onclick: get('p12') }]);
   }
   function createCA() {
     const name = h('input', { value: 'Root CA', name: 'name' }), cn = h('input', { placeholder: 'пусто — как название' }), org = h('input', { placeholder: 'Организация' }), years = h('input', { value: '10', type: 'number' });
@@ -966,6 +1095,12 @@ async function pagePKI(main) {
       [{ label: 'Отмена' }, { label: 'Выпустить', primary: true, onclick: async () => { await api('POST', '/pki/certs', { ca_id: ca.value, domain: dom.value, sans: sans.value.split(',').map(x => x.trim()).filter(Boolean), days: +days.value }); load(); toast('Выпущен. Назначьте его сайту: Сайты → Изменить → «HTTPS и доступ».'); } }]);
   }
   await load();
+}
+
+// certBadge показывает, сколько сертификату осталось.
+function certBadge(c) {
+  const days = Math.floor((new Date(c.not_after) - Date.now()) / 86400000);
+  return days < 0 ? badge('истёк', 'err') : days <= 30 ? badge(`осталось ${days} дн.`, 'warn') : badge('действует', 'ok');
 }
 
 // ---------- Терминал ----------

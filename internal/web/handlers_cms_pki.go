@@ -227,6 +227,10 @@ func (a *App) handlePKIDeleteCA(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, fmt.Sprintf("у этого CA есть выпущенные сертификаты (%d) — сначала удалите их", n))
 		return
 	}
+	if users := a.clientCAUsers(id); len(users) > 0 {
+		fail(w, 400, "по сертификатам этого CA пускают на сайты: "+strings.Join(users, ", "))
+		return
+	}
 	if err := a.PKI.DeleteCA(id); err != nil {
 		fail(w, 400, err.Error())
 		return
@@ -351,6 +355,7 @@ func (a *App) handlePKIRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	problems := a.detachCert(r.Context(), serial)
+	a.RefreshCRL(r.Context(), true)
 	a.audit(r, "pki.revoke", "#"+serial)
 	writeJSON(w, 200, map[string]any{"ok": true, "warnings": problems})
 }
@@ -359,6 +364,11 @@ func (a *App) handlePKIDelete(w http.ResponseWriter, r *http.Request) {
 	serial := r.PathValue("serial")
 	if _, ok := a.certMeta(serial); !ok {
 		fail(w, 404, "сертификат не найден")
+		return
+	}
+	// удаление клиентского сертификата стёрло бы запись об отзыве, и он снова стал бы действующим
+	if m, _ := a.certMeta(serial); m.Kind == pki.KindClient && len(a.clientCAUsers(pki.CAOf(m))) > 0 && time.Now().Before(m.NotAfter) {
+		fail(w, 400, "действующий клиентский сертификат нельзя удалить, пока по этому CA пускают на сайты: отзовите его")
 		return
 	}
 	problems := a.detachCert(r.Context(), serial)

@@ -118,10 +118,7 @@ func (a *App) elevate(w http.ResponseWriter, r *http.Request, password, totp str
 	u := a.userFrom(r)
 	ip := clientIP(r)
 	key := u.ID + "|" + ip + "|" + u.PassHash
-	a.mu.Lock()
-	until := a.elevated[key]
-	a.mu.Unlock()
-	if time.Now().Before(until) {
+	if a.elevated5(r) {
 		return true
 	}
 	need := func(msg string) bool {
@@ -129,7 +126,7 @@ func (a *App) elevate(w http.ResponseWriter, r *http.Request, password, totp str
 		return false
 	}
 	if password == "" {
-		return need("действие над системным процессом: подтвердите паролем")
+		return need("подтвердите действие паролем")
 	}
 	if !a.attemptAllowed(ip) {
 		fail(w, 429, "слишком много попыток, повторите позже")
@@ -147,6 +144,14 @@ func (a *App) elevate(w http.ResponseWriter, r *http.Request, password, totp str
 	a.elevated[key] = time.Now().Add(elevateFor)
 	a.mu.Unlock()
 	return true
+}
+
+// elevated5 — пароль уже подтверждали в последние пять минут.
+func (a *App) elevated5(r *http.Request) bool {
+	u := a.userFrom(r)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return time.Now().Before(a.elevated[u.ID+"|"+clientIP(r)+"|"+u.PassHash])
 }
 
 // procAction выполняет действие над каждой целью; критичные процессы требуют пароля.
@@ -232,6 +237,10 @@ func (a *App) handleNginxFilePut(w http.ResponseWriter, r *http.Request) {
 		Check   bool
 	}
 	if !decode(w, r, &in) {
+		return
+	}
+	old, _ := a.Nginx.ReadConf(in.Name, false)
+	if !in.Check && !a.guardDangerous(w, r, old, in.Content) {
 		return
 	}
 	out, err := a.Nginx.WriteConf(a.nginxNote(r, "файл "+in.Name, true), in.Name, in.Content, in.Check)

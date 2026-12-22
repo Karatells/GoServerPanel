@@ -48,7 +48,16 @@ func (a *App) siteTLS(s store.Site) *nginx.TLS {
 		return nil
 	}
 	if cert, key, ok := a.PKI.Paths(s.CertID); ok {
-		return &nginx.TLS{Cert: cert, Key: key}
+		t := &nginx.TLS{Cert: cert, Key: key}
+		if ca := s.Options.ClientCA; ca != "" {
+			// при ошибке пути остаются пустыми и сайт отвечает 503
+			if caPath, crl, err := a.PKI.ClientCAFiles(ca, a.certs()); err == nil {
+				t.ClientCA, t.CRL = caPath, crl
+			} else {
+				a.Run.Log("вход по сертификату %s: %v", s.Domain, err)
+			}
+		}
+		return t
 	}
 	return nil
 }
@@ -225,8 +234,13 @@ func (a *App) checkSiteRefs(s *store.Site, selfID string) error {
 		return fmt.Errorf("PHP %s не установлен — установите его в разделе «PHP & Модули»", s.PHPVersion)
 	}
 	if s.CertID != "" {
-		if m, ok := a.certMeta(s.CertID); !ok || m.Revoked {
-			return fmt.Errorf("сертификат не найден или отозван")
+		if m, ok := a.certMeta(s.CertID); !ok || m.Revoked || m.Kind != "" {
+			return fmt.Errorf("сертификат не найден, отозван или не является серверным")
+		}
+	}
+	if ca := s.Options.ClientCA; ca != "" {
+		if _, _, err := a.PKI.ClientCAFiles(ca, a.certs()); err != nil {
+			return fmt.Errorf("вход по сертификату: %w", err)
 		}
 	}
 	var clash string
@@ -304,6 +318,9 @@ func (a *App) handleSiteCreate(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &s) {
 		return
 	}
+	if !a.guardDangerous(w, r, "", customText(s)) {
+		return
+	}
 	if err := a.createSite(r.Context(), &s); err != nil {
 		fail(w, 400, err.Error())
 		return
@@ -322,7 +339,12 @@ func (a *App) handleSiteUpdate(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &s) {
 		return
 	}
+	if s.Version != 0 && s.Version != old.Version && r.URL.Query().Get("check") != "1" {
+		fail(w, 409, "сайт изменили, пока вы его редактировали: откройте настройки заново")
+		return
+	}
 	s.ID, s.Created, s.CMS = old.ID, old.Created, old.CMS
+	s.Version = old.Version + 1
 	keepHashes(&s, old)
 	if err := nginx.Validate(&s, a.Cfg.WWWRoot); err != nil {
 		fail(w, 400, err.Error())
@@ -338,6 +360,9 @@ func (a *App) handleSiteUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Query().Get("check") == "1" {
 		a.checkSite(w, r, old, s)
+		return
+	}
+	if !a.guardDangerous(w, r, customText(old), customText(s)) {
 		return
 	}
 	if err := a.prepareRoot(s.Root, s.PHPVersion); err != nil {
@@ -457,6 +482,10 @@ func (a *App) handleSiteConfigPut(w http.ResponseWriter, r *http.Request) {
 	}
 	old := s
 	s.RawConfig = strings.ReplaceAll(in.Config, "\r\n", "\n")
+	s.Version++
+	if r.URL.Query().Get("check") != "1" && !a.guardDangerous(w, r, customText(old), customText(s)) {
+		return
+	}
 	if s.RawConfig != "" && s.Protected {
 		fail(w, 400, "сайт защищён входом: ручной конфиг не поддерживает защиту — сначала отключите её")
 		return
@@ -481,6 +510,7 @@ func (a *App) handleSiteConfigPut(w http.ResponseWriter, r *http.Request) {
 		for i := range d.Sites {
 			if d.Sites[i].ID == s.ID {
 				d.Sites[i].RawConfig = s.RawConfig
+				d.Sites[i].Version = s.Version
 			}
 		}
 		return nil

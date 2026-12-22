@@ -322,6 +322,9 @@ func renderProxy(b *strings.Builder, p store.ProxyRule, group string) {
 		line("proxy_no_cache $http_authorization;")
 		line("proxy_cache_use_stale error timeout updating;")
 	}
+	if p.Retry {
+		line("proxy_next_upstream error timeout http_502 http_503 http_504;")
+	}
 	if p.NoBuffering {
 		line("proxy_buffering off;")
 		line("proxy_request_buffering off;")

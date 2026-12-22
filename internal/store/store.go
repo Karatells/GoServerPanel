@@ -38,6 +38,7 @@ type ProxyRule struct {
 	Headers        []Header `json:"headers,omitempty"`
 	CacheZone      string   `json:"cache_zone,omitempty"`
 	CacheValid     string   `json:"cache_valid,omitempty"`
+	Retry          bool     `json:"retry,omitempty"` // при 502–504 пробовать следующий сервер
 }
 
 // Location — свой маршрут сайта.
@@ -79,6 +80,7 @@ type Site struct {
 	Protected  bool        `json:"protected"` // доступ только после входа (общие аккаунты SiteUsers)
 	Created    time.Time   `json:"created"`
 	Options    SiteOptions `json:"options"`
+	Version    int         `json:"version"` // растёт при каждом изменении: защита от одновременной правки
 }
 
 // SiteOptions — расширенные настройки домена; пустое значение ничего не добавляет в конфиг.
@@ -108,7 +110,21 @@ type SiteOptions struct {
 	AccessLog        string     `json:"access_log,omitempty"` // "" — combined, off, json
 	LogBuffer        bool       `json:"log_buffer,omitempty"`
 	Cache            SiteCache  `json:"fcgi_cache"`
-	Locations        []Location `json:"locations,omitempty"`
+	// защита
+	TLS13Only      bool         `json:"tls13_only,omitempty"`
+	HTTP3          bool         `json:"http3,omitempty"`
+	ClientCA       string       `json:"client_ca,omitempty"` // пускать только с сертификатом этого CA
+	ClientOptional bool         `json:"client_optional,omitempty"`
+	NoSymlinks     bool         `json:"no_symlinks,omitempty"`
+	Methods        []string     `json:"methods,omitempty"`
+	HotlinkProtect bool         `json:"hotlink_protect,omitempty"`
+	HotlinkAllow   []string     `json:"hotlink_allow,omitempty"`
+	CSP            string       `json:"csp,omitempty"`
+	CSPReportOnly  bool         `json:"csp_report_only,omitempty"`
+	StaticRules    []StaticRule `json:"static_rules,omitempty"`
+	FcgiTimeout    int          `json:"fcgi_timeout,omitempty"`
+	FcgiBigBuffers bool         `json:"fcgi_big_buffers,omitempty"`
+	Locations      []Location   `json:"locations,omitempty"`
 }
 
 // PHPPool — отдельный пул PHP-FPM сайта; по умолчанию выключен (общий пул версии).
@@ -135,7 +151,8 @@ type Header struct {
 
 type CertMeta struct {
 	Serial    string    `json:"serial"`
-	CAID      string    `json:"ca_id"` // пусто — устаревший единственный CA ("default")
+	CAID      string    `json:"ca_id"`          // пусто — устаревший единственный CA ("default")
+	Kind      string    `json:"kind,omitempty"` // client — сертификат посетителя
 	Domain    string    `json:"domain"`
 	SANs      []string  `json:"sans"`
 	NotBefore time.Time `json:"not_before"`
@@ -434,4 +451,10 @@ type Stream struct {
 	Servers []string `json:"servers"`
 	Timeout string   `json:"timeout"`
 	Allow   []string `json:"allow"`
+}
+
+// StaticRule — свой срок кэша в браузере для перечисленных расширений.
+type StaticRule struct {
+	Ext     string `json:"ext"` // jpg|png
+	Expires string `json:"expires"`
 }

@@ -295,6 +295,16 @@ func headerLines(s store.Site, https bool) []string {
 		}
 		out = append(out, `add_header Strict-Transport-Security "`+v+`" always;`)
 	}
+	if o.CSP != "" {
+		name := "Content-Security-Policy"
+		if o.CSPReportOnly {
+			name += "-Report-Only"
+		}
+		out = append(out, "add_header "+name+` "`+o.CSP+`" always;`)
+	}
+	if https && o.HTTP3 {
+		out = append(out, `add_header Alt-Svc 'h3=":443"; ma=86400' always;`)
+	}
 	for _, h := range o.Headers {
 		out = append(out, "add_header "+h.Name+` "`+h.Value+`" always;`)
 	}
@@ -392,6 +402,12 @@ func listenLines(s store.Site, https bool) string {
 	out := "    listen " + port + flags + ";\n"
 	if s.Options.IPv6 {
 		out += "    listen [::]:" + port + flags + ";\n"
+	}
+	if https && s.Options.HTTP3 {
+		out += "    listen 443 quic;\n"
+		if s.Options.IPv6 {
+			out += "    listen [::]:443 quic;\n"
+		}
 	}
 	return out
 }
