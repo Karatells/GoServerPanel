@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"goserverpanel/internal/config"
 	"goserverpanel/internal/execx"
@@ -54,6 +55,9 @@ type Manager struct {
 	// настраиваются в тестах; пустой SbinDir — не проверять наличие бинарника php-fpm
 	InfoDir string // списки файлов пакетов dpkg
 	SbinDir string
+
+	StateDir string     // сессии и временные файлы отдельных пулов
+	poolMu   sync.Mutex // очередь изменений pool.d
 }
 
 // служебные пакеты, не являющиеся модулями FPM

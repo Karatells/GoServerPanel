@@ -79,6 +79,17 @@ type SiteOptions struct {
 	SecurityHeaders  bool       `json:"security_headers,omitempty"`
 	Headers          []Header   `json:"headers,omitempty"`
 	CORSOrigins      []string   `json:"cors_origins,omitempty"`
+	Pool             PHPPool    `json:"php_pool"`
+}
+
+// PHPPool — отдельный пул PHP-FPM сайта; по умолчанию выключен (общий пул версии).
+type PHPPool struct {
+	Enabled       bool   `json:"enabled,omitempty"`
+	MaxChildren   int    `json:"max_children,omitempty"`
+	MemoryLimit   string `json:"memory_limit,omitempty"`
+	MaxExecution  int    `json:"max_execution,omitempty"`
+	UploadMax     string `json:"upload_max,omitempty"`
+	DisplayErrors bool   `json:"display_errors,omitempty"`
 }
 
 // AuthUser — пользователь входа по паролю; Password приходит из формы и не хранится.

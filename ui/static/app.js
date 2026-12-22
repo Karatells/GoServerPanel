@@ -507,7 +507,15 @@ function siteOptions(o) {
     h('button', { class: 'sm danger', onclick: () => { headers.splice(i, 1); drawH(); } }, '✕'))));
   drawH();
   const cors = area(o.cors_origins, 'https://app.example.com или *');
+  const p = o.php_pool || {};
+  const own = check('Отдельный пул PHP-FPM для этого домена', p.enabled), errs = check('Показывать ошибки PHP посетителям', p.display_errors);
+  const children = num(p.max_children, '5'), memory = h('input', { value: p.memory_limit || '', placeholder: 'как в php.ini, например 256M' }),
+    exec = num(p.max_execution, 'как в php.ini'), upload = h('input', { value: p.upload_max || '', placeholder: 'как в php.ini, например 64M' });
+  const poolBox = h('div', {}, field('Процессов PHP не больше', children), field('Память на запрос', memory), field('Время выполнения, с', exec), field('Размер загружаемого файла', upload), errs.el);
+  const syncPool = () => { poolBox.style.display = own.get() ? '' : 'none'; };
+  own.input.addEventListener('change', syncPool); syncPool();
   return {
+    php: h('div', {}, h('p', { class: 'muted small' }, 'По умолчанию все сайты одной версии PHP используют общий пул. Отдельный пул даёт сайту свои лимиты, свой каталог сессий и запрещает скриптам читать чужие сайты (open_basedir). Процессы запускаются только при запросах и работают от того же пользователя веб-сервера.'), own.el, poolBox),
     main: h('div', {}, ipv6.el, def.el, canon.el, maint.el, field('Адреса без режима обслуживания', maintAllow)),
     secure: h('div', {}, field('HSTS', hsts, 'Браузер запомнит, что сайт доступен только по HTTPS, на весь срок. Отменить это на стороне посетителя нельзя.'), hstsSub.el),
     files: h('div', {}, field('Обработка адресов (try_files)', tryf), field('Индексные файлы', index), autoindex.el, field('Страница 404', p404, 'Путь внутри сайта'), field('Страница ошибок 500/502/504', p50)),
@@ -518,7 +526,8 @@ function siteOptions(o) {
     values: () => ({ ipv6: ipv6.get(), default_server: def.get(), canonical_host: canon.get(), maintenance: maint.get(), maintenance_allow: lines(maintAllow),
       hsts: +hsts.value, hsts_subdomains: hstsSub.get(), try_files: tryf.value, index: lines(index), autoindex: autoindex.get(), page_404: p404.value.trim(), page_50x: p50.value.trim(),
       allow: lines(allow), deny: lines(deny), auth_users: users.map(u => ({ name: u.name, password: u.password || '' })), rate_limit: +rate.value || 0, rate_burst: +burst.value || 0, conn_limit: +conn.value || 0,
-      security_headers: sec.get(), headers, cors_origins: lines(cors) }),
+      security_headers: sec.get(), headers, cors_origins: lines(cors),
+      php_pool: { enabled: own.get(), max_children: +children.value || 0, memory_limit: memory.value.trim(), max_execution: +exec.value || 0, upload_max: upload.value.trim(), display_errors: errs.get() } }),
   };
 }
 
@@ -564,7 +573,7 @@ async function siteForm(s, done, startTab) {
   ];
   const opt = siteOptions(s.options || {});
   const panes = {
-    files: opt.files, access: opt.access, headers: opt.headers,
+    php: opt.php, files: opt.files, access: opt.access, headers: opt.headers,
     nginx: h('div', {}, h('p', { class: 'muted small' }, 'Директивы вставляются в server-блок сайта (и в HTTP-, и в HTTPS-вариант), остальные настройки сохраняются. Перед применением выполняется nginx -t; при ошибке ничего не меняется.'),
       h('div', { class: 'row gap-b' }, SNIPPETS.map(([l, t]) => h('button', { class: 'sm', title: 'Добавить в конец', onclick: () => { extra.value = (extra.value.trim() ? extra.value.replace(/\s*$/, '\n\n') : '') + t + '\n'; extra.focus(); } }, '+ ' + l))),
       extra, h('div', { class: 'row gap-t' }, h('button', { class: 'sm', onclick: () => { if (s.id) siteConfig(s, done); else toast('Сначала сохраните сайт', true); }, title: 'Полный конфиг файлом' }, 'Открыть полный конфиг…'))),
@@ -576,7 +585,7 @@ async function siteForm(s, done, startTab) {
   };
   const tabs = h('div'), body = h('div', { class: 'tab-body' });
   const show = k => {
-    tabs.replaceChildren(segmented([['main', 'Основное'], ['secure', 'HTTPS'], ['files', 'Файлы'], ['access', 'Доступ'], ['headers', 'Заголовки'], ['routes', 'Прокси и редиректы', proxies.length + redirects.length], ['nginx', 'Nginx', extra.value.trim() ? '•' : '']], k, show));
+    tabs.replaceChildren(segmented([['main', 'Основное'], ['secure', 'HTTPS'], ['php', 'PHP'], ['files', 'Файлы'], ['access', 'Доступ'], ['headers', 'Заголовки'], ['routes', 'Прокси и редиректы', proxies.length + redirects.length], ['nginx', 'Nginx', extra.value.trim() ? '•' : '']], k, show));
     body.replaceChildren(panes[k]);
   };
   show(startTab || 'main');

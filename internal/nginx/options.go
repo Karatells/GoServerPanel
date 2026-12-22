@@ -24,6 +24,7 @@ var (
 	originRe   = regexp.MustCompile(`^https?://[A-Za-z0-9.-]+(:\d{1,5})?$`)
 	fileNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 	siteIDRe   = regexp.MustCompile(`^[0-9a-f]{1,32}$`)
+	phpSizeRe  = regexp.MustCompile(`^[1-9]\d{0,5}[KMG]$`)
 )
 
 // SSHA — формат пароля, который nginx проверяет сам (без зависимости от crypt системы).
@@ -140,6 +141,22 @@ func validateOptions(s *store.Site) error {
 	if (len(o.AuthUsers) > 0 || o.DefaultServer || o.Maintenance) && !siteIDRe.MatchString(s.ID) && s.ID != "" {
 		return fmt.Errorf("некорректный идентификатор сайта")
 	}
+	if p := &o.Pool; p.Enabled {
+		if s.PHPVersion == "" {
+			return fmt.Errorf("отдельный пул PHP требует выбранной версии PHP")
+		}
+		if p.MaxChildren == 0 {
+			p.MaxChildren = 5
+		}
+		if p.MaxChildren < 1 || p.MaxChildren > 200 || p.MaxExecution < 0 || p.MaxExecution > 3600 {
+			return fmt.Errorf("пул PHP: процессов 1–200, время выполнения 0–3600 с")
+		}
+		for _, v := range []string{p.MemoryLimit, p.UploadMax} {
+			if v != "" && !phpSizeRe.MatchString(v) {
+				return fmt.Errorf("пул PHP: размер вида 128M или 1G, получено %q", v)
+			}
+		}
+	}
 	if o.CanonicalHost && len(s.Aliases) == 0 {
 		return fmt.Errorf("перенаправление алиасов включено, а алиасов нет")
 	}
@@ -154,6 +171,9 @@ func (m *Manager) authPath(domain string) string {
 func (m *Manager) writeAuth(s store.Site) error {
 	p := m.authPath(s.Domain)
 	if len(s.Options.AuthUsers) == 0 {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 		return nil
 	}
 	var b strings.Builder

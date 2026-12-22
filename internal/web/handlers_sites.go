@@ -14,6 +14,7 @@ import (
 
 	"goserverpanel/internal/execx"
 	"goserverpanel/internal/nginx"
+	"goserverpanel/internal/php"
 	"goserverpanel/internal/store"
 )
 
@@ -88,6 +89,16 @@ func (a *App) undoSite(data []byte) {
 		return nil
 	})
 	_ = a.Nginx.RestoreAuth(old)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	keep := ""
+	if ownPool(old) {
+		keep = old.PHPVersion
+		if _, err := a.PHP.EnsurePool(ctx, old.PHPVersion, a.sitePool(old)); err != nil && a.Run.Log != nil {
+			a.Run.Log("пул PHP после отката: %v", err)
+		}
+	}
+	_ = a.PHP.RemovePools(ctx, old.ID, keep)
 }
 
 // siteNote подписывает изменение сайта; old — что вернуть, если его не подтвердят.
@@ -114,12 +125,54 @@ func (a *App) checkDefaultServer(s store.Site) error {
 	return nil
 }
 
-func (a *App) applySite(ctx context.Context, s store.Site) (string, error) {
-	sock := ""
-	if s.PHPVersion != "" {
-		sock = a.PHP.Socket(s.PHPVersion)
+func ownPool(s store.Site) bool {
+	return s.Options.Pool.Enabled && s.PHPVersion != "" && s.Enabled
+}
+
+func (a *App) siteSock(s store.Site) string {
+	switch {
+	case s.PHPVersion == "":
+		return ""
+	case s.Options.Pool.Enabled:
+		return a.PHP.PoolSocket(s.PHPVersion, s.ID)
 	}
-	return a.Nginx.Apply(ctx, s, a.siteTLS(s), sock)
+	return a.PHP.Socket(s.PHPVersion)
+}
+
+func (a *App) sitePool(s store.Site) php.Pool {
+	// каталог сайта целиком (public_html и соседние), но не весь www_root
+	base := filepath.Clean(s.Root)
+	if parent := filepath.Dir(base); strings.HasPrefix(parent, filepath.Clean(a.Cfg.WWWRoot)+string(filepath.Separator)) {
+		base = parent
+	}
+	p := s.Options.Pool
+	return php.Pool{ID: s.ID, Domain: s.Domain, Base: []string{base}, MaxChildren: p.MaxChildren,
+		MemoryLimit: p.MemoryLimit, MaxExecution: p.MaxExecution, UploadMax: p.UploadMax, DisplayErrors: p.DisplayErrors}
+}
+
+// applySite: сначала пул PHP (чтобы nginx не указывал на отсутствующий сокет), потом конфиг,
+// и только после успеха убираются ненужные пулы.
+func (a *App) applySite(ctx context.Context, s store.Site) (string, error) {
+	restore := func(context.Context) {}
+	if ownPool(s) {
+		var err error
+		if restore, err = a.PHP.EnsurePool(ctx, s.PHPVersion, a.sitePool(s)); err != nil {
+			return "", err
+		}
+	}
+	out, err := a.Nginx.Apply(ctx, s, a.siteTLS(s), a.siteSock(s))
+	if err != nil {
+		restore(ctx)
+		return out, err
+	}
+	keep := ""
+	if ownPool(s) {
+		keep = s.PHPVersion
+	}
+	if err := a.PHP.RemovePools(ctx, s.ID, keep); err != nil {
+		a.Run.Log("пул PHP сайта %s: %v", s.Domain, err)
+	}
+	return out, nil
 }
 
 // ensureTraversable добавляет r-x для group/other на каждом каталоге от root вверх до www_root,
@@ -322,6 +375,9 @@ func (a *App) handleSiteDelete(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error())
 		return
 	}
+	if err := a.PHP.RemovePools(r.Context(), s.ID, ""); err != nil && a.Run.Log != nil {
+		a.Run.Log("пул PHP сайта %s: %v", s.Domain, err)
+	}
 	_ = a.Store.Update(func(d *store.Data) error {
 		for i := range d.Sites {
 			if d.Sites[i].ID == s.ID {
@@ -380,11 +436,7 @@ func (a *App) handleSiteConfigGet(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "сайт не найден")
 		return
 	}
-	sock := ""
-	if s.PHPVersion != "" {
-		sock = a.PHP.Socket(s.PHPVersion)
-	}
-	gen := a.Nginx.Render(s, a.siteTLS(s), sock)
+	gen := a.Nginx.Render(s, a.siteTLS(s), a.siteSock(s))
 	cfg := gen
 	if s.RawConfig != "" {
 		cfg = s.RawConfig
@@ -414,11 +466,7 @@ func (a *App) handleSiteConfigPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Query().Get("check") == "1" {
-		sock := ""
-		if s.PHPVersion != "" {
-			sock = a.PHP.Socket(s.PHPVersion)
-		}
-		if _, err := a.Nginx.Check(r.Context(), s, a.siteTLS(s), sock); err != nil {
+		if _, err := a.Nginx.Check(r.Context(), s, a.siteTLS(s), a.siteSock(s)); err != nil {
 			fail(w, 400, err.Error())
 			return
 		}
@@ -486,20 +534,16 @@ func (a *App) handleNginxReload(w http.ResponseWriter, r *http.Request) {
 
 // checkSite проверяет настройки из формы, ничего не сохраняя, и показывает будущий конфиг.
 func (a *App) checkSite(w http.ResponseWriter, r *http.Request, old, s store.Site) {
-	sock := ""
-	if s.PHPVersion != "" {
-		sock = a.PHP.Socket(s.PHPVersion)
-	}
 	next := s.RawConfig
 	if next == "" {
-		next = a.Nginx.Render(s, a.siteTLS(s), sock)
+		next = a.Nginx.Render(s, a.siteTLS(s), a.siteSock(s))
 	}
 	prev := old.RawConfig
 	if prev == "" {
-		prev = a.Nginx.Render(old, a.siteTLS(old), a.PHP.Socket(old.PHPVersion))
+		prev = a.Nginx.Render(old, a.siteTLS(old), a.siteSock(old))
 	}
 	res := map[string]any{"ok": true, "config": next, "diff": nginx.Diff(prev, next)}
-	if _, err := a.Nginx.Check(r.Context(), s, a.siteTLS(s), sock); err != nil {
+	if _, err := a.Nginx.Check(r.Context(), s, a.siteTLS(s), a.siteSock(s)); err != nil {
 		res["ok"], res["error"] = false, err.Error()
 	}
 	writeJSON(w, 200, res)
