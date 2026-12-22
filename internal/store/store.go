@@ -27,6 +27,29 @@ type ProxyRule struct {
 	Upstreams []string `json:"upstreams"`
 	WebSocket bool     `json:"websocket"`
 	Balance   string   `json:"balance"` // round_robin | least_conn | ip_hash
+
+	Keepalive      int      `json:"keepalive,omitempty"`
+	ConnectTimeout int      `json:"connect_timeout,omitempty"` // секунды; 0 — по умолчанию nginx
+	ReadTimeout    int      `json:"read_timeout,omitempty"`
+	SendTimeout    int      `json:"send_timeout,omitempty"`
+	NoBuffering    bool     `json:"no_buffering,omitempty"`
+	StripPrefix    bool     `json:"strip_prefix,omitempty"` // убирать Path из адреса запроса к upstream
+	VerifyTLS      bool     `json:"verify_tls,omitempty"`
+	Headers        []Header `json:"headers,omitempty"`
+}
+
+// Location — свой маршрут сайта.
+type Location struct {
+	Match     string `json:"match"` // "", =, ^~, ~, ~*
+	Path      string `json:"path"`
+	Action    string `json:"action"` // files, redirect, status, deny, custom
+	Alias     string `json:"alias,omitempty"`
+	TryFiles  string `json:"try_files,omitempty"` // "" или spa
+	Autoindex bool   `json:"autoindex,omitempty"`
+	Expires   string `json:"expires,omitempty"`
+	Target    string `json:"target,omitempty"`
+	Code      int    `json:"code,omitempty"`
+	Extra     string `json:"extra,omitempty"`
 }
 
 type Redirect struct {
@@ -80,6 +103,7 @@ type SiteOptions struct {
 	Headers          []Header   `json:"headers,omitempty"`
 	CORSOrigins      []string   `json:"cors_origins,omitempty"`
 	Pool             PHPPool    `json:"php_pool"`
+	Locations        []Location `json:"locations,omitempty"`
 }
 
 // PHPPool — отдельный пул PHP-FPM сайта; по умолчанию выключен (общий пул версии).

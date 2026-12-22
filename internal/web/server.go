@@ -373,6 +373,8 @@ func (a *App) Handler() http.Handler {
 	r("GET /api/nginx/settings", lvlAdmin, a.handleNginxSettingsGet)
 	r("PUT /api/nginx/settings", lvlAdmin, a.handleNginxSettingsPut)
 
+	r("POST /api/nginx/simulate", lvlWrite, a.handleNginxSimulate)
+	r("POST /api/nginx/upstream-check", lvlWrite, a.handleUpstreamCheck)
 	r("GET /api/nginx/history", lvlAdmin, a.handleNginxHistory)
 	r("GET /api/nginx/history/{id}/diff", lvlAdmin, a.handleNginxDiff)
 	r("POST /api/nginx/history/{id}/restore", lvlAdmin, a.handleNginxRestore)

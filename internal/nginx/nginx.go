@@ -103,8 +103,18 @@ func Validate(s *store.Site, wwwRoot string) error {
 			return fmt.Errorf("слишком много upstream-серверов")
 		}
 		var scheme string
-		for _, raw := range p.Upstreams {
-			u, err := url.Parse(raw)
+		if err := validateProxy(p); err != nil {
+			return err
+		}
+		for i, raw := range p.Upstreams {
+			addr, params := splitUpstream(raw)
+			for _, v := range params {
+				if !upParamRe.MatchString(v) {
+					return fmt.Errorf("неизвестный параметр upstream %q (есть weight=, max_fails=, fail_timeout=, max_conns=, backup, down)", v)
+				}
+			}
+			p.Upstreams[i] = strings.Join(append([]string{addr}, params...), " ")
+			u, err := url.Parse(addr)
 			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !hostPortRe.MatchString(u.Host) || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 				return fmt.Errorf("некорректный upstream %q (ожидается http(s)://host:port)", raw)
 			}
@@ -134,6 +144,9 @@ func Validate(s *store.Site, wwwRoot string) error {
 		}
 	}
 	if err := validateOptions(s); err != nil {
+		return err
+	}
+	if err := validateLocations(s, wwwRoot); err != nil {
 		return err
 	}
 	s.Extra = strings.TrimSpace(strings.ReplaceAll(s.Extra, "\r\n", "\n"))
@@ -223,18 +236,9 @@ func render(s store.Site, tls *TLS, phpSock, logDir, gate, authFile string) stri
 	fmt.Fprintf(&b, "# Managed by GoServerPanel (site %s). Ручные правки будут перезаписаны.\n", s.ID)
 
 	for i, p := range s.Proxies {
-		if len(p.Upstreams) < 2 {
-			continue
+		if needsGroup(p) {
+			renderUpstream(&b, upstreamName(s.Domain, i), p)
 		}
-		fmt.Fprintf(&b, "upstream %s {\n", upstreamName(s.Domain, i))
-		if p.Balance == "least_conn" || p.Balance == "ip_hash" {
-			fmt.Fprintf(&b, "    %s;\n", strings.ReplaceAll(p.Balance, "_", "_"))
-		}
-		for _, raw := range p.Upstreams {
-			u, _ := url.Parse(raw)
-			fmt.Fprintf(&b, "    server %s;\n", u.Host)
-		}
-		b.WriteString("}\n\n")
 	}
 
 	b.WriteString(httpLevel(s))
@@ -283,23 +287,18 @@ func render(s store.Site, tls *TLS, phpSock, logDir, gate, authFile string) stri
 			if p.Path == "/" {
 				rootProxied = true
 			}
-			target := p.Upstreams[0]
-			if len(p.Upstreams) > 1 {
-				u, _ := url.Parse(p.Upstreams[0])
-				target = u.Scheme + "://" + upstreamName(s.Domain, i)
+			group := ""
+			if needsGroup(p) {
+				group = upstreamName(s.Domain, i)
 			}
-			fmt.Fprintf(&l, "\n    location ^~ %s {\n        proxy_pass %s;\n        proxy_http_version 1.1;\n", p.Path, target)
-			l.WriteString("        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n")
-			l.WriteString("        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n")
-			if p.WebSocket {
-				l.WriteString("        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection \"upgrade\";\n        proxy_read_timeout 3600s;\n")
-			} else {
-				l.WriteString("        proxy_set_header Connection \"\";\n")
-			}
-			l.WriteString("    }\n")
+			renderProxy(&l, p, group)
 		}
 		if s.Root != "" {
 			l.WriteString("\n    location ~ /\\.(?!well-known) {\n        deny all;\n    }\n")
+		}
+		// после запрета скрытых файлов, но раньше кэша статики и PHP: порядок regex важен
+		l.WriteString(renderLocations(s, https))
+		if s.Root != "" {
 			if s.Cache {
 				l.WriteString("\n    location ~* \\.(?:css|js|jpe?g|gif|png|svg|ico|webp|woff2?|ttf|eot)$ {\n        expires 30d;\n        access_log off;\n        add_header Cache-Control \"public\";\n")
 				for _, h := range append(headerLines(s, https), serverHeaders(s.Extra)...) {
@@ -307,7 +306,7 @@ func render(s store.Site, tls *TLS, phpSock, logDir, gate, authFile string) stri
 				}
 				l.WriteString("    }\n")
 			}
-			if !rootProxied {
+			if !rootProxied && !ownsRoot(s) {
 				l.WriteString(rootLocation(s))
 			}
 			if s.PHPVersion != "" {

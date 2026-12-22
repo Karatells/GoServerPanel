@@ -531,6 +531,82 @@ function siteOptions(o) {
   };
 }
 
+function proxyRule(p, remove) {
+  p.headers = p.headers || [];
+  const num = (k, ph) => h('input', { type: 'number', min: 0, value: p[k] || '', placeholder: ph, oninput: e => p[k] = +e.target.value || 0 });
+  const flag = (k, label) => h('label', { class: 'c' }, h('input', { type: 'checkbox', checked: p[k], onchange: e => p[k] = e.target.checked }), label);
+  const out = h('span', { class: 'small' });
+  const ping = guard(async () => {
+    out.textContent = 'проверяю…'; out.className = 'small muted';
+    const lines = [];
+    for (const u of p.upstreams || []) { const r = await api('POST', '/nginx/upstream-check', { upstream: u }); lines.push(h('div', { class: r.ok ? 'ok-text' : 'warn' }, u.split(' ')[0] + ': ' + r.message)); }
+    out.className = 'small'; out.replaceChildren(...lines);
+  });
+  const hBox = h('div');
+  const drawH = () => hBox.replaceChildren(...p.headers.map((x, i) => h('div', { class: 'row gap-b' },
+    h('input', { value: x.name, class: 'w-m', placeholder: 'Заголовок', oninput: e => x.name = e.target.value }),
+    h('input', { value: x.value, class: 'grow', placeholder: 'значение, можно $remote_addr', oninput: e => x.value = e.target.value }),
+    h('button', { class: 'sm danger', onclick: () => { p.headers.splice(i, 1); drawH(); } }, '✕'))));
+  drawH();
+  return h('div', { class: 'sub proxy-rule' },
+    h('div', { class: 'row' }, h('input', { value: p.path, class: 'w-s', placeholder: '/', 'aria-label': 'Путь', oninput: e => p.path = e.target.value }),
+      h('input', { value: (p.upstreams || []).join(', '), class: 'grow', placeholder: 'http://127.0.0.1:3000', 'aria-label': 'Upstream', oninput: e => p.upstreams = e.target.value.split(',').map(x => x.trim()).filter(Boolean) }),
+      h('button', { class: 'sm danger', title: 'Убрать правило', onclick: remove }, '✕')),
+    h('div', { class: 'row' }, flag('websocket', 'WebSocket'),
+      h('select', { class: 'w-m', 'aria-label': 'Балансировка', onchange: e => p.balance = e.target.value }, ['round_robin', 'least_conn', 'ip_hash'].map(b => h('option', { value: b, selected: b === (p.balance || 'round_robin') }, b))),
+      h('button', { class: 'sm', onclick: ping }, 'Проверить upstream')), out,
+    h('details', { class: 'section' }, h('summary', {}, 'Дополнительно'),
+      flag('strip_prefix', 'Убирать путь правила из адреса (/api/x → /x)'), flag('no_buffering', 'Без буферизации (SSE, потоковые ответы)'), flag('verify_tls', 'Проверять сертификат upstream (https)'),
+      h('div', { class: 'grid' }, field('Соединение, с', num('connect_timeout', '60')), field('Чтение, с', num('read_timeout', '60')), field('Отправка, с', num('send_timeout', '60')), field('Keepalive-соединений', num('keepalive', 'выключено'))),
+      h('h3', {}, 'Заголовки к upstream'), h('p', { class: 'muted small' }, 'Host, X-Real-IP и X-Forwarded-* передаются сами; заголовок с тем же именем заменяет стандартный.'), hBox,
+      h('button', { class: 'sm', onclick: () => { p.headers.push({ name: '', value: '' }); drawH(); } }, '+ заголовок')));
+}
+
+// Редактор location. Порядок имеет значение только для регулярных выражений.
+function locationEditor(list) {
+  const box = h('div');
+  const text = (l, k, ph, cls) => h('input', { value: l[k] || '', class: cls || 'grow', placeholder: ph, autocapitalize: 'none', spellcheck: false, oninput: e => l[k] = e.target.value });
+  const pick = (l, k, options, onpick, label) => h('select', { 'aria-label': label, class: 'w-m', onchange: e => { l[k] = typeof options[0][0] === 'number' ? +e.target.value : e.target.value; if (onpick) onpick(); } }, options.map(([v, t]) => h('option', { value: v, selected: v === (l[k] ?? options[0][0]) }, t)));
+  const fields = l => {
+    if (l.action === 'files') return [text(l, 'alias', 'свой каталог (пусто — внутри корня сайта)'),
+      h('div', { class: 'row' }, pick(l, 'try_files', [['', 'нет файла — 404'], ['spa', 'SPA']], null, 'try_files'), text(l, 'expires', 'кэш: 30d', 'w-s'),
+        h('label', { class: 'c' }, h('input', { type: 'checkbox', checked: l.autoindex, onchange: e => l.autoindex = e.target.checked }), 'список файлов')),
+      h('p', { class: 'muted small' }, 'PHP здесь не выполняется и не отдаётся исходником. Свой каталог требует типа ^~ и пути с / на конце.')];
+    if (l.action === 'redirect') { l.code = [301, 302, 307, 308].includes(l.code) ? l.code : 301; return [h('div', { class: 'row' }, text(l, 'target', 'https://… или /new'), pick(l, 'code', [[301, '301'], [302, '302'], [307, '307'], [308, '308']], null, 'Код'))]; }
+    if (l.action === 'status') { l.code = [200, 204, 403, 404, 410, 444, 503].includes(l.code) ? l.code : 404; return [pick(l, 'code', [200, 204, 403, 404, 410, 444, 503].map(c => [c, String(c)]), null, 'Код ответа')]; }
+    return [];
+  };
+  const draw = () => box.replaceChildren(...list.map((l, i) => {
+    const extra = h('textarea', { class: 'code tiny', spellcheck: 'false', placeholder: 'свои директивы этого location', oninput: e => l.extra = e.target.value });
+    extra.value = l.extra || '';
+    const move = d => () => { list.splice(i + d, 0, list.splice(i, 1)[0]); draw(); };
+    return h('div', { class: 'sub location' },
+      h('div', { class: 'row' }, pick(l, 'match', [['', 'префикс'], ['=', '= точно'], ['^~', '^~ префикс без regex'], ['~', '~ regex'], ['~*', '~* без регистра']], null, 'Тип'), text(l, 'path', '/path/'),
+        h('button', { class: 'sm', title: 'Выше', disabled: i === 0, onclick: move(-1) }, '↑'), h('button', { class: 'sm', title: 'Ниже', disabled: i === list.length - 1, onclick: move(1) }, '↓'),
+        h('button', { class: 'sm danger', title: 'Убрать маршрут', onclick: () => { list.splice(i, 1); draw(); } }, '✕')),
+      pick(l, 'action', [['files', 'отдавать файлы'], ['redirect', 'перенаправить'], ['status', 'ответить кодом'], ['deny', 'запретить'], ['custom', 'только свои директивы']], draw, 'Действие'),
+      fields(l), extra);
+  }));
+  draw();
+  return h('div', {}, h('p', { class: 'muted small' }, 'nginx выбирает: точное совпадение, затем самый длинный префикс; если он не ^~, побеждает первое подходящее regex. Для запретов и перенаправлений «префикс» записывается как ^~, чтобы их нельзя было обойти.'),
+    box, h('button', { class: 'sm', onclick: () => { list.push({ match: '', path: '', action: 'files' }); draw(); } }, '+ маршрут'));
+}
+
+// «Какой location сработает для адреса» — по конфигу, который получится из формы.
+function urlTester(getConfig, initial) {
+  const input = h('input', { class: 'grow', value: initial, 'aria-label': 'Адрес для проверки', autocapitalize: 'none', spellcheck: false }), out = h('div');
+  const run = guard(async () => {
+    out.replaceChildren(h('p', { class: 'muted small' }, 'Считаю…'));
+    try {
+      const r = await api('POST', '/nginx/simulate', { config: await getConfig(), url: input.value });
+      out.replaceChildren(h('div', { class: 'sub sim' }, h('div', { class: 'mono small' }, r.server || '—'), h('h3', { class: 'mono' }, r.location || 'location не выбран'),
+        r.directives.length ? h('pre', { class: 'log' }, r.directives.join('\n')) : null, r.notes.map(n => h('p', { class: 'warn small' }, n))));
+    } catch (e) { out.replaceChildren(h('pre', { class: 'log errbox' }, e.message)); }
+  });
+  input.addEventListener('keydown', e => { if (e.key === 'Enter') run(); });
+  return h('div', { class: 'gap-t url-tester' }, h('div', { class: 'row' }, input, h('button', { class: 'sm', onclick: run }, 'Проверить URL')), out);
+}
+
 async function siteForm(s, done, startTab) {
   const isNew = !s;
   s = s || { domain: '', aliases: [], root: '', php_version: '', force_https: false, cert_id: '', proxies: [], redirects: [], cache: true, max_body: '64m' };
@@ -550,12 +626,9 @@ async function siteForm(s, done, startTab) {
   const maxBody = h('input', { value: s.max_body || '64m', name: 'max_body' });
   const proxies = JSON.parse(JSON.stringify(s.proxies || [])), redirects = JSON.parse(JSON.stringify(s.redirects || []));
   const pBox = h('div'), rBox = h('div');
-  const drawP = () => pBox.replaceChildren(...proxies.map((p, i) => h('div', { class: 'sub' },
-    h('div', { class: 'row' }, h('input', { value: p.path, class: 'w-s', placeholder: '/', 'aria-label': 'Путь', oninput: e => p.path = e.target.value }),
-      h('input', { value: (p.upstreams || []).join(', '), class: 'grow', placeholder: 'http://127.0.0.1:3000 (несколько через запятую — балансировка)', 'aria-label': 'Upstream', oninput: e => p.upstreams = e.target.value.split(',').map(x => x.trim()).filter(Boolean) }),
-      h('button', { class: 'sm danger', title: 'Убрать правило', onclick: () => { proxies.splice(i, 1); drawP(); } }, '✕')),
-    h('div', { class: 'row' }, h('label', { class: 'c' }, h('input', { type: 'checkbox', checked: p.websocket, onchange: e => p.websocket = e.target.checked }), 'WebSocket'),
-      h('select', { class: 'w-m', 'aria-label': 'Балансировка', onchange: e => p.balance = e.target.value }, ['round_robin', 'least_conn', 'ip_hash'].map(b => h('option', { value: b, selected: b === (p.balance || 'round_robin') }, b)))))));
+  const drawP = () => pBox.replaceChildren(...proxies.map((p, i) => proxyRule(p, () => { proxies.splice(i, 1); drawP(); })));
+  const locations = JSON.parse(JSON.stringify((s.options || {}).locations || []));
+  const locBox = locationEditor(locations);
   const drawR = () => rBox.replaceChildren(...redirects.map((r, i) => h('div', { class: 'row gap-b' },
     h('input', { value: r.from, class: 'w-s', placeholder: '/old', oninput: e => r.from = e.target.value }),
     h('input', { value: r.to, class: 'grow', placeholder: 'https://… или /new', oninput: e => r.to = e.target.value }),
@@ -580,16 +653,16 @@ async function siteForm(s, done, startTab) {
     main: h('div', {}, field('Домен', domain), field('Алиасы', aliases), field('Корневая директория', root),
       field('Версия PHP', phpSel, 'Показаны установленные версии. Другие — в разделе «PHP».'), field('Максимальный размер запроса', maxBody), cache.el, opt.main),
     secure: h('div', {}, field('Сертификат', certSel, 'Выпускаются в разделе «SSL».'), force.el, opt.secure, prot.el, protNote),
-    routes: h('div', {}, h('h3', {}, 'Reverse proxy'), pBox, h('button', { class: 'sm', onclick: () => { proxies.push({ path: '/', upstreams: [], websocket: false, balance: 'round_robin' }); drawP(); } }, '+ правило прокси'),
-      h('h3', {}, 'Редиректы'), rBox, h('button', { class: 'sm', onclick: () => { redirects.push({ from: '', to: '', code: 301 }); drawR(); } }, '+ редирект')),
+    routes: h('div', {}, h('h3', {}, 'Reverse proxy'), h('p', { class: 'muted small' }, 'Несколько адресов через запятую — балансировка. После адреса можно указать параметры: http://10.0.0.1:80 weight=3, http://10.0.0.2:80 backup.'), pBox, h('button', { class: 'sm', onclick: () => { proxies.push({ path: '/', upstreams: [], websocket: false, balance: 'round_robin' }); drawP(); } }, '+ правило прокси'),
+      h('h3', {}, 'Редиректы'), rBox, h('button', { class: 'sm', onclick: () => { redirects.push({ from: '', to: '', code: 301 }); drawR(); } }, '+ редирект'), h('h3', {}, 'Маршруты (location)'), locBox),
   };
   const tabs = h('div'), body = h('div', { class: 'tab-body' });
   const show = k => {
-    tabs.replaceChildren(segmented([['main', 'Основное'], ['secure', 'HTTPS'], ['php', 'PHP'], ['files', 'Файлы'], ['access', 'Доступ'], ['headers', 'Заголовки'], ['routes', 'Прокси и редиректы', proxies.length + redirects.length], ['nginx', 'Nginx', extra.value.trim() ? '•' : '']], k, show));
+    tabs.replaceChildren(segmented([['main', 'Основное'], ['secure', 'HTTPS'], ['php', 'PHP'], ['files', 'Файлы'], ['access', 'Доступ'], ['headers', 'Заголовки'], ['routes', 'Маршруты', proxies.length + redirects.length + locations.length], ['nginx', 'Nginx', extra.value.trim() ? '•' : '']], k, show));
     body.replaceChildren(panes[k]);
   };
   show(startTab || 'main');
-  const collect = () => ({ ...s, domain: domain.value, aliases: aliases.value.split(',').map(x => x.trim()).filter(Boolean), root: root.value.trim(), php_version: phpSel.value, cert_id: certSel.value, force_https: force.get(), cache: cache.get(), protected: prot.get(), max_body: maxBody.value, proxies, redirects, extra: extra.value, options: opt.values() });
+  const collect = () => ({ ...s, domain: domain.value, aliases: aliases.value.split(',').map(x => x.trim()).filter(Boolean), root: root.value.trim(), php_version: phpSel.value, cert_id: certSel.value, force_https: force.get(), cache: cache.get(), protected: prot.get(), max_body: maxBody.value, proxies, redirects, extra: extra.value, options: { ...opt.values(), locations } });
   const preview = h('div');
   const checkBtn = isNew ? null : h('div', { class: 'gap-t' }, h('button', { class: 'sm', onclick: guard(async () => {
     preview.replaceChildren(h('p', { class: 'muted small' }, 'Проверяю…'));
@@ -598,7 +671,7 @@ async function siteForm(s, done, startTab) {
       preview.replaceChildren(h('pre', { class: 'log ' + (r.ok ? 'okbox' : 'errbox') }, r.ok ? 'nginx -t: конфигурация корректна, ничего не сохранено' : r.error),
         r.diff.length ? diffLines(r.diff) : h('p', { class: 'muted small' }, 'Конфиг сайта не изменится.'));
     } catch (e) { preview.replaceChildren(h('pre', { class: 'log errbox' }, e.message)); }
-  }) }, 'Проверить и показать изменения'), preview);
+  }) }, 'Проверить и показать изменения'), preview, urlTester(() => api('PUT', '/sites/' + s.id + '?check=1', collect()).then(r => r.config), (s.cert_id ? 'https://' : 'http://') + s.domain + '/'));
   modal(isNew ? 'Новый сайт' : 'Сайт ' + s.domain, h('div', {},
     s.raw_config ? h('div', { class: 'banner' }, 'У сайта ручной конфиг nginx: настройки из этой формы не изменят его. Вернуть генерируемый можно через «Конфиг».') : null, tabs, body, checkBtn),
     [{ label: 'Отмена' }, {
