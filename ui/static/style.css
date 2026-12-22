@@ -159,7 +159,7 @@ textarea.code { white-space: pre; tab-size: 4; line-height: 1.5; }
 pre.log.okbox { background: color-mix(in srgb, var(--ok) 12%, var(--panel)); color: var(--text); border: 1px solid color-mix(in srgb, var(--ok) 40%, transparent); }
 pre.log.errbox { background: color-mix(in srgb, var(--err) 10%, var(--panel)); color: var(--err); border: 1px solid color-mix(in srgb, var(--err) 45%, transparent); }
 .row > pre.log, .card > div > pre.log { margin-top: 12px; }
-.grid.phead { display: grid; gap: 12px; grid-template-columns: 1.3fr 1.1fr 1fr; margin-bottom: 12px; }
+.phead { display: grid; gap: 12px; grid-template-columns: 1.3fr 1.1fr 1fr; margin-bottom: 12px; }
 .phead > .card { margin: 0; }
 .tile { padding: 12px 14px; }
 .meter { display: flex; align-items: center; gap: 8px; margin: 3px 0; font-size: 12px; }
@@ -227,9 +227,6 @@ td.cpu { white-space: nowrap; }
   .toasts { bottom: 72px; }
   input.filter { width: 100%; }
   .hide-s { display: none; }
-  .grid.ptiles { grid-template-columns: 1fr 1fr; gap: 8px; }
-  .ptiles .tile:last-child { grid-column: 1 / -1; }
-  .tile { padding: 10px 12px; }
   .bottomnav a { font-size: 10px; padding: 7px 1px; }
   .row.sp > div:has(> .seg) { flex: 1 1 100%; }
   .row.sp > .seg { margin-bottom: 8px; }
@@ -240,4 +237,19 @@ td.cpu { white-space: nowrap; }
   .page-h .row { width: 100%; }
   .page-h .row > input.filter { flex: 1 1 100%; }
   textarea.tall { min-height: 45vh; }
+  .phead { grid-template-columns: 1fr 1fr; gap: 8px; }
+  .phead .card:last-child { grid-column: 1 / -1; }
+  .tile { padding: 10px 12px; }
+  .spark { display: none; }
+  .phead .meter .mv { display: none; }
+  input.wide-filter { width: 100%; }
+  .only-s { display: block; font-weight: 600; font-family: system-ui, sans-serif; font-size: 13px; }
+  .ctext { display: block; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+  table.procs th, table.procs td { padding: 6px 8px; }
+  table.procs .c-pid, table.procs th:first-child { display: none; }
+  .cbar { display: none; }
+  .chips { flex-wrap: nowrap; overflow-x: auto; }
+  .chips button { flex: none; min-height: 32px; }
+  .pactions { position: static; }
+  .pactions button { min-height: 40px; }
 }
