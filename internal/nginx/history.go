@@ -478,25 +478,31 @@ func (m *Manager) Confirm() error {
 
 // Revert отменяет неподтверждённое изменение.
 func (m *Manager) Revert(ctx context.Context, why string) error {
+	undo, err := m.revert(ctx, why)
+	// вызывается без блокировки: обработчик сам обращается к менеджеру
+	if err == nil && len(undo) > 0 && m.OnRevert != nil {
+		m.OnRevert(undo)
+	}
+	return err
+}
+
+func (m *Manager) revert(ctx context.Context, why string) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p := m.loadPending()
 	if p == nil {
-		return nil
+		return nil, nil
 	}
 	ch, err := m.restoreChanges(p.Previous)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if m.timer != nil {
 		m.timer.Stop()
 	}
 	_ = os.Remove(m.pendingPath())
 	if _, err = m.commit(WithNote(ctx, "—", "откат: "+why, false), ch, false); err != nil {
-		return err
+		return nil, err
 	}
-	if len(p.Undo) > 0 && m.OnRevert != nil {
-		m.OnRevert(p.Undo)
-	}
-	return nil
+	return p.Undo, nil
 }

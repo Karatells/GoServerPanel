@@ -194,6 +194,19 @@ func TestSiteLifecycle(t *testing.T) {
 	if b, _ := os.ReadFile(conf); !strings.Contains(string(b), "Managed by GoServerPanel") {
 		t.Error("generated config not restored")
 	}
+	// отмена рискованной правки из формы возвращает и настройки панели, и не блокирует следующие
+	_, site, _ = e.call("GET", "/api/sites/"+id, nil, c, nil)
+	site["options"] = map[string]any{"deny": []string{"10.9.9.9"}}
+	if code, res, _ := e.call("PUT", "/api/sites/"+id, site, c, nil); code != 200 || res["pending"] != true {
+		t.Fatalf("deny: %d %v", code, res)
+	}
+	if code, _, _ := e.call("POST", "/api/nginx/pending/revert", nil, c, nil); code != 200 {
+		t.Errorf("revert: %d", code)
+	}
+	_, after, _ := e.call("GET", "/api/sites/"+id, nil, c, nil)
+	if o, _ := after["options"].(map[string]any); o["deny"] != nil {
+		t.Errorf("настройки сайта не вернулись: %v", o)
+	}
 	if code, _, _ := e.call("DELETE", "/api/sites/"+id, nil, c, nil); code != 200 {
 		t.Errorf("delete: %d", code)
 	}
