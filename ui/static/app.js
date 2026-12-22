@@ -993,7 +993,7 @@ async function settingsTab(body) {
   });
   card.append(h('p', { class: 'muted small' }, 'Настройки из nginx.conf. Пустое поле — директивы нет и действует значение nginx. Каждое сохранение попадает в «Историю».'),
     h('div', { class: 'chips' }, h('span', { class: 'muted small' }, 'Пресет:'), r.presets.map(p => h('button', { class: 'sm', title: p.help, onclick: preset(p) }, p.title))),
-    search, sections, warn,
+    search, ...sections, warn,
     h('div', { class: 'row actions-bar' }, counter, h('button', { onclick: send(true) }, 'Проверить'), h('button', { class: 'primary', onclick: send(false) }, 'Сохранить и применить')), res);
   body.replaceChildren(card);
   mark();

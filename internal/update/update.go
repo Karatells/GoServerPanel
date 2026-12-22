@@ -29,7 +29,7 @@ import (
 
 // Current — версия сборки. Переопределяется при сборке релиза:
 // -ldflags "-X goserverpanel/internal/update.Current=1.2.3"
-var Current = "0.8.0"
+var Current = "0.8.1"
 
 const (
 	maxBinary   = 128 << 20
