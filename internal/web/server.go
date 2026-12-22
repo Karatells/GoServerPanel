@@ -51,6 +51,7 @@ type App struct {
 	mu        sync.Mutex
 	attempts  map[string]*attempt
 	termToken map[string]termGrant
+	elevated  map[string]time.Time // подтверждения паролем для опасных действий
 }
 
 type attempt struct {
@@ -371,8 +372,8 @@ func (a *App) Handler() http.Handler {
 	r("PUT /api/nginx/settings", lvlAdmin, a.handleNginxSettingsPut)
 
 	r("GET /api/processes", lvlAdmin, a.handleProcesses)
-	r("POST /api/processes/{pid}/signal", lvlAdmin, a.handleProcSignal)
-	r("POST /api/processes/{pid}/nice", lvlAdmin, a.handleProcNice)
+	r("POST /api/processes/signal", lvlAdmin, a.handleProcSignal)
+	r("POST /api/processes/nice", lvlAdmin, a.handleProcNice)
 
 	r("GET /api/php", lvlAny, a.handlePHPVersions)
 	r("POST /api/php/{ver}/install", lvlWrite, a.handlePHPInstall)

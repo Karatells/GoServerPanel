@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 
 	"goserverpanel/internal/config"
 	"goserverpanel/internal/execx"
@@ -31,7 +33,14 @@ type TLS struct{ Cert, Key string }
 type Manager struct {
 	Cfg *config.Config
 	Run *execx.Runner
+
+	PidFile    string        // по умолчанию /run/nginx.pid
+	ReloadWait time.Duration // сколько ждать новых рабочих процессов
+
+	mu sync.Mutex // очередь изменений конфигурации
 }
+
+var optsNone = execx.Opts{}
 
 // Validate проверяет и нормализует пользовательский ввод (всё, что попадает в конфиг).
 func Validate(s *store.Site, wwwRoot string) error {
@@ -141,10 +150,26 @@ func validateExtra(x string) error {
 	if strings.ContainsRune(x, 0) {
 		return fmt.Errorf("свои директивы nginx: недопустимый символ")
 	}
-	if depth, ok := braceDepth(x); !ok || depth != 0 {
-		return fmt.Errorf("свои директивы nginx: скобки { } не сбалансированы")
+	if _, err := Parse(x); err != nil {
+		return fmt.Errorf("свои директивы nginx: %w", err)
 	}
 	return nil
+}
+
+// serverHeaders — add_header уровня server из своих директив: nginx не наследует их
+// в location, где есть собственный add_header, поэтому генератор повторяет их там.
+func serverHeaders(extra string) []string {
+	f, err := Parse(extra)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, n := range f.Nodes {
+		if !n.IsBlk && n.Name == "add_header" {
+			out = append(out, "add_header "+n.Value()+";")
+		}
+	}
+	return out
 }
 
 // GateAddr возвращает host:port, по которому nginx обращается к панели (из listen).
@@ -249,7 +274,11 @@ func Render(s store.Site, tls *TLS, phpSock, logDir, gate string) string {
 		if s.Root != "" {
 			l.WriteString("\n    location ~ /\\.(?!well-known) {\n        deny all;\n    }\n")
 			if s.Cache {
-				l.WriteString("\n    location ~* \\.(?:css|js|jpe?g|gif|png|svg|ico|webp|woff2?|ttf|eot)$ {\n        expires 30d;\n        access_log off;\n        add_header Cache-Control \"public\";\n    }\n")
+				l.WriteString("\n    location ~* \\.(?:css|js|jpe?g|gif|png|svg|ico|webp|woff2?|ttf|eot)$ {\n        expires 30d;\n        access_log off;\n        add_header Cache-Control \"public\";\n")
+				for _, h := range serverHeaders(s.Extra) {
+					l.WriteString("        " + h + "\n")
+				}
+				l.WriteString("    }\n")
 			}
 			if !rootProxied {
 				if s.PHPVersion != "" {
@@ -301,85 +330,41 @@ func (m *Manager) linkPath(domain string) string {
 	return filepath.Join(m.Cfg.NginxEnabled, "gsp-"+domain+".conf")
 }
 
-func (m *Manager) setLink(domain string, enabled bool) error {
-	lp := m.linkPath(domain)
-	_ = os.Remove(lp)
-	if !enabled {
-		return nil
-	}
-	if err := os.MkdirAll(m.Cfg.NginxEnabled, 0o755); err != nil {
-		return err
-	}
-	return os.Symlink(m.confPath(domain), lp)
-}
-
-// Apply записывает конфиг, проверяет `nginx -t` и перезагружает nginx.
-// При ошибке проверки прежнее состояние восстанавливается, а изменения не применяются.
+// Apply записывает конфиг сайта; при ошибке изменения не применяются.
 func (m *Manager) Apply(ctx context.Context, s store.Site, tls *TLS, phpSock string) (string, error) {
 	return m.apply(ctx, s, tls, phpSock, false)
 }
 
-// Check проверяет конфиг сайта через nginx -t и возвращает всё как было.
+// Check проверяет конфиг сайта, не меняя боевые файлы.
 func (m *Manager) Check(ctx context.Context, s store.Site, tls *TLS, phpSock string) (string, error) {
 	return m.apply(ctx, s, tls, phpSock, true)
 }
 
-func (m *Manager) apply(ctx context.Context, s store.Site, tls *TLS, phpSock string, checkOnly bool) (rendered string, err error) {
-	rendered = s.RawConfig
+func (m *Manager) apply(ctx context.Context, s store.Site, tls *TLS, phpSock string, checkOnly bool) (string, error) {
+	rendered := s.RawConfig
 	if rendered == "" {
 		rendered = Render(s, tls, phpSock, m.Cfg.NginxLogDir, GateAddr(m.Cfg.Listen))
 	}
 	cp := m.confPath(s.Domain)
-	old, oldErr := os.ReadFile(cp)
-	_, linkErr := os.Lstat(m.linkPath(s.Domain))
-	hadLink := linkErr == nil
-
-	if err := os.MkdirAll(m.Cfg.NginxAvailable, 0o755); err != nil {
-		return rendered, err
+	link := change{path: m.linkPath(s.Domain), link: cp}
+	if !s.Enabled {
+		link = change{path: m.linkPath(s.Domain), delete: true}
 	}
-	if err := os.WriteFile(cp, []byte(rendered), 0o644); err != nil {
-		return rendered, err
-	}
-	if err := m.setLink(s.Domain, s.Enabled); err != nil {
-		return rendered, err
-	}
-	out, terr := m.Test(ctx)
-	if terr != nil || checkOnly {
-		if oldErr == nil {
-			_ = os.WriteFile(cp, old, 0o644)
-		} else {
-			_ = os.Remove(cp)
-		}
-		_ = m.setLink(s.Domain, hadLink && oldErr == nil)
-		if terr != nil {
-			return rendered, fmt.Errorf("nginx -t: %s", out)
-		}
-		return rendered, nil
-	}
-	if rerr := m.Reload(ctx); rerr != nil {
-		return rendered, fmt.Errorf("конфиг применён, но перезагрузка nginx не удалась: %w", rerr)
-	}
-	return rendered, nil
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, err := m.commit(ctx, []change{{path: cp, data: []byte(rendered), mode: 0o644}, link}, checkOnly)
+	return rendered, err
 }
 
+// Remove удаляет конфиг сайта. Если без него nginx не проходит проверку, ничего не меняется.
 func (m *Manager) Remove(ctx context.Context, domain string) error {
-	cp := m.confPath(domain)
-	old, oldErr := os.ReadFile(cp)
-	_, linkErr := os.Lstat(m.linkPath(domain))
-	_ = os.Remove(m.linkPath(domain))
-	_ = os.Remove(cp)
-	if !m.Run.DryRun && !m.Installed() {
-		return nil // проверять и перезагружать нечего
-	}
-	if out, err := m.Test(ctx); err != nil {
-		// мешает чужой конфиг: возвращаем всё как было, чтобы панель и диск не расходились
-		if oldErr == nil {
-			_ = os.WriteFile(cp, old, 0o644)
-			_ = m.setLink(domain, linkErr == nil)
-		}
-		return fmt.Errorf("nginx -t: %s", out)
-	}
-	return m.Reload(ctx)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, err := m.commit(ctx, []change{
+		{path: m.linkPath(domain), delete: true},
+		{path: m.confPath(domain), delete: true},
+	}, false)
+	return err
 }
 
 func (m *Manager) Test(ctx context.Context) (string, error) {

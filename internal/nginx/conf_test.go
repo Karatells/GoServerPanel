@@ -4,8 +4,10 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"goserverpanel/internal/config"
 	"goserverpanel/internal/execx"
@@ -64,8 +66,8 @@ func TestApplySettings(t *testing.T) {
 	if !strings.Contains(out, "\t\tgzip off;") || !strings.Contains(out, "\tserver_tokens off;") {
 		t.Errorf("вложенный server не должен меняться, отступ должен сохраняться:\n%s", out)
 	}
-	if d, ok := braceDepth(out); !ok || d != 0 {
-		t.Errorf("скобки нарушены")
+	if _, err := Parse(out); err != nil {
+		t.Errorf("результат не разбирается: %v", err)
 	}
 	if strings.Index(out, "worker_rlimit_nofile") > strings.Index(out, "events {") {
 		t.Errorf("директива главного контекста должна стоять до events")
@@ -83,7 +85,8 @@ func TestApplySettings(t *testing.T) {
 func fakeManager(t *testing.T) (*Manager, string) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "nginx")
-	script := "#!/bin/sh\nif grep -rq BAD " + dir + "/conf; then echo 'bad directive' >&2; exit 1; fi\n"
+	// -t -c файл проверяет копию; BADRELOAD проходит проверку, но «не принимается» при reload
+	script := "#!/bin/sh\nd=" + dir + "/conf\n[ \"$2\" = -c ] && d=$(dirname \"$3\")\nif [ \"$1\" = -t ] && grep -rqw BAD $d; then echo \"bad directive in $d\" >&2; exit 1; fi\n"
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -162,5 +165,119 @@ func TestExtraRendersAndValidates(t *testing.T) {
 		if err := Validate(&s, "/var/www"); err == nil {
 			t.Errorf("%q должно отклоняться (выход за server-блок)", bad)
 		}
+	}
+}
+
+func TestCandidateDoesNotTouchLiveFiles(t *testing.T) {
+	m, dir := fakeManager(t)
+	ctx := context.Background()
+	live := filepath.Join(dir, "conf", "conf.d", "x.conf")
+	// nginx в этом тесте фиксирует, что боевого файла во время проверки нет
+	probe := "#!/bin/sh\nif [ \"$2\" = -c ]; then test -e " + live + " && exit 1; grep -q 'candidate' $(dirname \"$3\")/conf.d/x.conf || exit 1; fi\n"
+	if err := os.WriteFile(m.Cfg.NginxBin, []byte(probe), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.WriteConf(ctx, "conf.d/x.conf", "# candidate\n", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(live); err == nil {
+		t.Fatal("проверка записала боевой файл")
+	}
+}
+
+func TestStagingRewritesPathsAndLinks(t *testing.T) {
+	m, dir := fakeManager(t)
+	conf := filepath.Join(dir, "conf")
+	m.Cfg.NginxAvailable, m.Cfg.NginxEnabled = filepath.Join(conf, "sites-available"), filepath.Join(conf, "sites-enabled")
+	_ = os.MkdirAll(m.Cfg.NginxAvailable, 0o755)
+	_ = os.MkdirAll(m.Cfg.NginxEnabled, 0o755)
+	_ = os.WriteFile(filepath.Join(m.Cfg.NginxAvailable, "a.conf"), []byte("include "+conf+"/snippets/s;\n"), 0o644)
+	_ = os.Symlink(filepath.Join(m.Cfg.NginxAvailable, "a.conf"), filepath.Join(m.Cfg.NginxEnabled, "a.conf"))
+	st, err := m.newStaging()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(st.dir)
+	p, _ := st.mapped(filepath.Join(m.Cfg.NginxEnabled, "a.conf"))
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), conf+"/") || !strings.Contains(string(b), st.dir) {
+		t.Fatalf("пути не переписаны: %s", b)
+	}
+	if target, _ := os.Readlink(p); !strings.HasPrefix(target, st.dir) {
+		t.Fatalf("ссылка ведёт в боевой каталог: %s", target)
+	}
+}
+
+func TestReloadRejectedRollsBack(t *testing.T) {
+	m, dir := fakeManager(t)
+	ctx := context.Background()
+	logDir := filepath.Join(dir, "logs")
+	_ = os.MkdirAll(logDir, 0o755)
+	m.Cfg.NginxLogDir = logDir
+	m.ReloadWait = 500 * time.Millisecond
+	// «главный процесс» — сам тест; новых рабочих после reload не появится
+	m.PidFile = filepath.Join(dir, "nginx.pid")
+	_ = os.WriteFile(m.PidFile, []byte(strconv.Itoa(os.Getpid())), 0o644)
+	p := filepath.Join(dir, "conf", "nginx.conf")
+	_, err := m.WriteConf(ctx, "nginx.conf", sample+"# new\n", false)
+	if err == nil {
+		t.Fatal("ожидалась ошибка: nginx не принял конфигурацию")
+	}
+	if b, _ := os.ReadFile(p); string(b) != sample {
+		t.Fatalf("файл не откатился: %v", err)
+	}
+}
+
+func TestParseRoundTrip(t *testing.T) {
+	cases := []string{
+		sample,
+		"",
+		"# только комментарий",
+		"events { worker_connections 768; }\n",
+		"if ($a = \"b}{;\") { return 200 'x;{'; }\n",
+		"location ~ \"^/a{2}$\" {\n  set $x ${host}y; # хвост\n}\n\n",
+		"a\n  b\n  # c\n  d ;",
+	}
+	for _, c := range cases {
+		f, err := Parse(c)
+		if err != nil {
+			t.Errorf("%q: %v", c, err)
+			continue
+		}
+		if got := f.String(); got != c {
+			t.Errorf("потери при разборе:\n%q\n%q", c, got)
+		}
+	}
+	for _, bad := range []string{"a {", "}", "a", "a \"b;", "{ }", "a ${x;"} {
+		if _, err := Parse(bad); err == nil {
+			t.Errorf("%q должно отклоняться", bad)
+		}
+	}
+	one := "events { worker_connections 768; }\nhttp {}\n"
+	out, err := ApplySettings(one, map[string]string{"worker_connections": "10", "gzip": "on"})
+	if err != nil || ReadSettings(out)["worker_connections"] != "10" || ReadSettings(out)["gzip"] != "on" {
+		t.Errorf("блок в одну строку: %v %q", err, out)
+	}
+}
+
+func FuzzParse(f *testing.F) {
+	f.Add(sample)
+	f.Add("a 'b\\'c' ${d} { e; }")
+	f.Fuzz(func(t *testing.T, s string) {
+		p, err := Parse(s)
+		if err == nil && p.String() != s {
+			t.Fatalf("round trip: %q → %q", s, p.String())
+		}
+	})
+}
+
+func TestServerHeadersRepeatedInCacheLocation(t *testing.T) {
+	s := store.Site{Domain: "a.com", Root: "/var/www/a.com/public_html", Cache: true, Extra: "add_header X-Frame-Options SAMEORIGIN always;"}
+	out := Render(s, nil, "", "/var/log/nginx", "")
+	if strings.Count(out, "add_header X-Frame-Options SAMEORIGIN always;") != 2 {
+		t.Fatalf("заголовок должен быть и в server, и в location кэша:\n%s", out)
 	}
 }

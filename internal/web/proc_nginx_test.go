@@ -1,11 +1,13 @@
 package web
 
 import (
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestProcessesAPI(t *testing.T) {
@@ -31,20 +33,56 @@ func TestProcessesAPI(t *testing.T) {
 	if !found {
 		t.Errorf("текущий процесс не найден в списке")
 	}
-	for _, pid := range []string{"1", "0", "abc", "999999999"} {
-		if code, _, _ := e.call("POST", "/api/processes/"+pid+"/signal", map[string]string{"signal": "KILL"}, admin, nil); code != 400 {
-			t.Errorf("pid %s: ожидался отказ, получено %d", pid, code)
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	defer cmd.Process.Kill()
+	time.Sleep(800 * time.Millisecond) // дольше, чем живёт кэш снимка
+	_, out, _ = e.call("GET", "/api/processes", nil, admin, nil)
+	var start float64
+	for _, p := range out["procs"].([]any) {
+		if m := p.(map[string]any); int(m["pid"].(float64)) == cmd.Process.Pid {
+			start = m["start"].(float64)
 		}
 	}
-	if code, _, _ := e.call("POST", "/api/processes/"+itoa(os.Getpid())+"/signal", map[string]string{"signal": "KILL"}, admin, nil); code != 400 {
-		t.Errorf("сигнал самой панели должен отклоняться: %d", code)
+	send := func(pid int, start float64, sig string, cookie *http.Cookie) (int, bool) {
+		code, out, _ := e.call("POST", "/api/processes/signal", map[string]any{"signal": sig, "targets": []any{map[string]any{"pid": pid, "start": start}}}, cookie, nil)
+		if code != 200 {
+			return code, false
+		}
+		return code, out["results"].([]any)[0].(map[string]any)["ok"].(bool)
 	}
-	if code, _, _ := e.call("POST", "/api/processes/2/signal", map[string]string{"signal": "BOOM"}, admin, nil); code != 400 {
+	if code, _ := send(cmd.Process.Pid, start, "KILL", viewer); code != 403 {
+		t.Errorf("viewer: %d", code)
+	}
+	if _, ok := send(cmd.Process.Pid, start+1, "KILL", admin); ok {
+		t.Errorf("другой момент запуска — сигнал не должен уйти")
+	}
+	for _, pid := range []int{1, os.Getpid(), 999999999} {
+		if _, ok := send(pid, 0, "KILL", admin); ok {
+			t.Errorf("pid %d: ожидался отказ", pid)
+		}
+	}
+	if _, ok := send(cmd.Process.Pid, start, "BOOM", admin); ok {
 		t.Errorf("неизвестный сигнал должен отклоняться")
 	}
+	select {
+	case <-done:
+		t.Fatal("процесс убит запросом, который должен был быть отклонён")
+	case <-time.After(200 * time.Millisecond):
+	}
+	if _, ok := send(cmd.Process.Pid, start, "KILL", admin); !ok {
+		t.Fatalf("KILL своей цели не прошёл")
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("процесс не завершился")
+	}
 }
-
-func itoa(n int) string { return strconv.Itoa(n) }
 
 func TestNginxFilesAPI(t *testing.T) {
 	e := newEnv(t)

@@ -101,8 +101,30 @@ func (m *Manager) ReadConf(name string, backup bool) (string, error) {
 	return string(b), nil
 }
 
-// WriteConf сохраняет файл. checkOnly — только проверить nginx -t и вернуть всё как было.
+// WriteConf сохраняет файл. checkOnly — только проверить, не меняя боевые файлы.
 func (m *Manager) WriteConf(ctx context.Context, name, content string, checkOnly bool) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.writeConf(ctx, name, content, checkOnly)
+}
+
+// EditConf читает файл, меняет его функцией edit и сохраняет — всё в одной очереди,
+// чтобы параллельное сохранение не потерялось.
+func (m *Manager) EditConf(ctx context.Context, name string, edit func(string) (string, error), checkOnly bool) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	old, err := m.ReadConf(name, false)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", name, err)
+	}
+	content, err := edit(old)
+	if err != nil {
+		return "", err
+	}
+	return m.writeConf(ctx, name, content, checkOnly)
+}
+
+func (m *Manager) writeConf(ctx context.Context, name, content string, checkOnly bool) (string, error) {
 	p, _, err := m.confPathOf(name)
 	if err != nil {
 		return "", err
@@ -114,41 +136,20 @@ func (m *Manager) WriteConf(ctx context.Context, name, content string, checkOnly
 	if name != "nginx.conf" && strings.TrimSpace(content) == "" {
 		return "", fmt.Errorf("пустой файл не сохраняется — удалите его")
 	}
-	if depth, ok := braceDepth(content); !ok || depth != 0 {
-		return "", fmt.Errorf("скобки { } не сбалансированы")
+	if _, err := Parse(content); err != nil {
+		return "", err
 	}
 	old, oldErr := os.ReadFile(p)
 	mode := os.FileMode(0o644)
 	if st, err := os.Stat(p); err == nil {
 		mode = st.Mode().Perm()
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return "", err
+	out, err := m.commit(ctx, []change{{path: p, data: []byte(content), mode: mode}}, checkOnly)
+	if err != nil {
+		return out, err
 	}
-	if err := atomicWrite(p, []byte(content), mode); err != nil {
-		return "", err
-	}
-	restore := func() {
-		if oldErr == nil {
-			_ = atomicWrite(p, old, mode)
-		} else {
-			_ = os.Remove(p)
-		}
-	}
-	out, terr := m.Test(ctx)
-	if terr != nil {
-		restore()
-		return out, fmt.Errorf("nginx -t: %s", out)
-	}
-	if checkOnly {
-		restore()
-		return out, nil
-	}
-	if oldErr == nil && string(old) != content {
+	if !checkOnly && oldErr == nil && string(old) != content {
 		_ = atomicWrite(p+".gsp-bak", old, 0o600)
-	}
-	if rerr := m.Reload(ctx); rerr != nil {
-		return out, fmt.Errorf("файл сохранён, но перезагрузка nginx не удалась: %w", rerr)
 	}
 	return out, nil
 }
@@ -161,23 +162,17 @@ func (m *Manager) DeleteConf(ctx context.Context, name string) error {
 	if g == "main" {
 		return fmt.Errorf("nginx.conf удалить нельзя")
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	old, err := os.ReadFile(p)
 	if err != nil {
 		return err
 	}
-	mode := os.FileMode(0o644)
-	if st, err := os.Stat(p); err == nil {
-		mode = st.Mode().Perm()
+	if _, err := m.commit(ctx, []change{{path: p, delete: true}}, false); err != nil {
+		return fmt.Errorf("файл не удалён: %w", err)
 	}
 	_ = atomicWrite(p+".gsp-bak", old, 0o600)
-	if err := os.Remove(p); err != nil {
-		return err
-	}
-	if out, terr := m.Test(ctx); terr != nil {
-		_ = atomicWrite(p, old, mode)
-		return fmt.Errorf("без этого файла nginx не запустится: %s", out)
-	}
-	return m.Reload(ctx)
+	return nil
 }
 
 func atomicWrite(path string, data []byte, mode os.FileMode) error {
@@ -203,36 +198,6 @@ func atomicWrite(path string, data []byte, mode os.FileMode) error {
 	return nil
 }
 
-// braceDepth считает баланс { } вне комментариев и строк. ok=false — отрицательный баланс.
-func braceDepth(s string) (depth int, ok bool) {
-	for _, line := range strings.Split(s, "\n") {
-		var q byte
-		for i := 0; i < len(line); i++ {
-			c := line[i]
-			switch {
-			case q != 0:
-				if c == '\\' {
-					i++
-				} else if c == q {
-					q = 0
-				}
-			case c == '#':
-				i = len(line)
-			case c == '"' || c == '\'':
-				q = c
-			case c == '{':
-				depth++
-			case c == '}':
-				depth--
-				if depth < 0 {
-					return depth, false
-				}
-			}
-		}
-	}
-	return depth, true
-}
-
 // ---------- настройки основного конфига ----------
 
 type Tunable struct {
@@ -252,71 +217,35 @@ var Tunables = []Tunable{
 	{"gzip_comp_level", "http", regexp.MustCompile(`^[1-9]$`)},
 }
 
-// scanDirectives находит директивы и блоки; возвращает для каждой строки текущий контекст.
-func scanDirectives(lines []string) (ctxs []string, opens map[string]int) {
-	ctxs = make([]string, len(lines))
-	opens = map[string]int{}
-	var stack []string
-	for i, line := range lines {
-		cur := ""
-		if len(stack) > 0 {
-			cur = stack[len(stack)-1]
-		}
-		ctxs[i] = cur
-		code := line
-		if j := strings.Index(code, "#"); j >= 0 {
-			code = code[:j]
-		}
-		t := strings.TrimSpace(code)
-		if strings.HasSuffix(t, "{") && len(stack) <= 1 {
-			f := strings.Fields(strings.TrimSuffix(t, "{"))
-			if len(f) > 0 {
-				if _, ok := opens[f[0]]; !ok && len(stack) == 0 {
-					opens[f[0]] = i
-				}
-				stack = append(stack, f[0])
-				continue
-			}
-		}
-		if strings.HasSuffix(t, "{") {
-			stack = append(stack, "?")
-		}
-		for n := strings.Count(t, "}"); n > 0 && len(stack) > 0; n-- {
-			stack = stack[:len(stack)-1]
+// blockOf возвращает список директив контекста ("" — главный) и сам блок.
+func blockOf(f *File, block string) (*[]*Node, *Node) {
+	if block == "" {
+		return &f.Nodes, nil
+	}
+	for _, n := range f.Nodes {
+		if n.IsBlk && n.Name == block {
+			return &n.Block, n
 		}
 	}
-	return
-}
-
-func firstWord(line string) (word, rest string) {
-	if j := strings.Index(line, "#"); j >= 0 {
-		line = line[:j]
-	}
-	t := strings.TrimSpace(line)
-	if t == "" || strings.HasSuffix(t, "{") || strings.HasPrefix(t, "}") {
-		return "", ""
-	}
-	t = strings.TrimSuffix(t, ";")
-	f := strings.Fields(t)
-	if len(f) == 0 {
-		return "", ""
-	}
-	return f[0], strings.Join(f[1:], " ")
+	return nil, nil
 }
 
 // ReadSettings возвращает значения известных директив (пусто — не задано).
 func ReadSettings(conf string) map[string]string {
-	lines := strings.Split(conf, "\n")
-	ctxs, _ := scanDirectives(lines)
 	out := map[string]string{}
 	for _, t := range Tunables {
 		out[t.Key] = ""
 	}
-	for i, l := range lines {
-		w, v := firstWord(l)
-		for _, t := range Tunables {
-			if w == t.Key && ctxs[i] == t.Block {
-				out[t.Key] = v
+	f, err := Parse(conf)
+	if err != nil {
+		return out
+	}
+	for _, t := range Tunables {
+		if list, _ := blockOf(f, t.Block); list != nil {
+			for _, n := range *list {
+				if !n.IsBlk && n.Name == t.Key {
+					out[t.Key] = n.Value()
+				}
 			}
 		}
 	}
@@ -325,6 +254,10 @@ func ReadSettings(conf string) map[string]string {
 
 // ApplySettings меняет, добавляет или удаляет (пустое значение) известные директивы.
 func ApplySettings(conf string, vals map[string]string) (string, error) {
+	f, err := Parse(conf)
+	if err != nil {
+		return "", fmt.Errorf("nginx.conf не разбирается: %w", err)
+	}
 	for _, t := range Tunables {
 		v, ok := vals[t.Key]
 		if !ok {
@@ -334,56 +267,85 @@ func ApplySettings(conf string, vals map[string]string) (string, error) {
 		if v != "" && !t.Re.MatchString(v) {
 			return "", fmt.Errorf("недопустимое значение %s: %q", t.Key, v)
 		}
-		var err error
-		if conf, err = setDirective(conf, t.Block, t.Key, v); err != nil {
+		if err := setDirective(f, t.Block, t.Key, v); err != nil {
 			return "", err
 		}
 	}
-	return conf, nil
+	return f.String(), nil
 }
 
-func setDirective(conf, block, key, val string) (string, error) {
-	lines := strings.Split(conf, "\n")
-	ctxs, opens := scanDirectives(lines)
-	found := false
-	out := make([]string, 0, len(lines)+1)
-	for i, l := range lines {
-		if w, _ := firstWord(l); w == key && ctxs[i] == block {
+// keptComments — комментарии из отступа удаляемой директивы, чтобы они не пропали.
+func keptComments(pre string) string {
+	if !strings.Contains(pre, "#") {
+		return ""
+	}
+	return strings.TrimRight(pre, " \t\r\n")
+}
+
+func setDirective(f *File, block, key, val string) error {
+	list, owner := blockOf(f, block)
+	if list == nil {
+		if val == "" {
+			return nil
+		}
+		return fmt.Errorf("в nginx.conf нет блока %s { }", block)
+	}
+	found, carry := false, ""
+	out := make([]*Node, 0, len(*list)+1)
+	for _, n := range *list {
+		if !n.IsBlk && n.Name == key {
 			if found || val == "" {
+				carry += keptComments(n.pre)
 				continue // дубль или удаление
 			}
 			found = true
-			indent := l[:len(l)-len(strings.TrimLeft(l, " \t"))]
-			out = append(out, indent+key+" "+val+";")
-			continue
+			n.Args, n.seps, n.mid = []string{val}, []string{" "}, ""
 		}
-		out = append(out, l)
+		if carry != "" {
+			n.pre, carry = carry+n.pre, ""
+		}
+		out = append(out, n)
 	}
+	if carry != "" {
+		if owner != nil {
+			owner.close = carry + owner.close
+		} else {
+			f.tail = carry + f.tail
+		}
+	}
+	*list = out
 	if found || val == "" {
-		return strings.Join(out, "\n"), nil
+		return nil
 	}
-	lines = out
-	if block == "" {
-		_, opens = scanDirectives(lines) // строки могли сдвинуться при удалении дублей
-		at := len(lines)
-		for _, b := range []string{"events", "http"} {
-			if i, ok := opens[b]; ok && i < at {
+	nn := &Node{Name: key, Args: []string{val}, seps: []string{" "}}
+	if owner == nil {
+		// главный контекст: перед первым блоком (events, http)
+		at := len(out)
+		for i, n := range out {
+			if n.IsBlk {
 				at = i
+				break
 			}
 		}
-		ins := key + " " + val + ";"
-		lines = append(lines[:at], append([]string{ins}, lines[at:]...)...)
-		return strings.Join(lines, "\n"), nil
-	}
-	i, ok := opens[block]
-	if !ok {
-		return "", fmt.Errorf("в nginx.conf нет блока %s { }", block)
+		if at == len(out) {
+			nn.pre = "\n"
+		} else {
+			// комментарии и пустые строки остаются перед новой директивой
+			nn.pre, out[at].pre = out[at].pre, "\n\n"
+			if nn.pre == "" {
+				out[at].pre = "\n"
+			}
+		}
+		*list = append(out[:at], append([]*Node{nn}, out[at:]...)...)
+		return nil
 	}
 	indent := "    "
-	if i+1 < len(lines) && strings.HasPrefix(lines[i+1], "\t") {
-		indent = "\t"
+	if len(out) > 0 {
+		if i := strings.LastIndexByte(out[0].pre, '\n'); i >= 0 && out[0].pre[i+1:] != "" {
+			indent = out[0].pre[i+1:]
+		}
 	}
-	ins := indent + key + " " + val + ";"
-	lines = append(lines[:i+1], append([]string{ins}, lines[i+1:]...)...)
-	return strings.Join(lines, "\n"), nil
+	nn.pre = "\n" + indent
+	*list = append([]*Node{nn}, out...)
+	return nil
 }

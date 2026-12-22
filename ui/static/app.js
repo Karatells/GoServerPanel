@@ -940,20 +940,37 @@ async function pageProcesses(main) {
     order(roots).forEach(p => walk(p, 0));
     return out;
   }
+  // действие над процессом; для системных сервер запросит пароль
+  const act = async (path, p, body, label) => {
+    let r;
+    try { r = await api('POST', path, { ...body, targets: [{ pid: p.pid, start: p.start }] }); }
+    catch (e) {
+      if (!e.data || !e.data.need_password) throw e;
+      const pw = h('input', { type: 'password', autocomplete: 'current-password' }), code = h('input', { inputmode: 'numeric', maxlength: 6 });
+      modal('Системный процесс ' + p.name, h('div', {}, h('p', { class: 'muted' }, 'Это может отрезать доступ к серверу или остановить службу. Подтверждение действует 5 минут.'), field('Пароль панели', pw), e.data.need_totp ? field('Код 2FA', code) : null),
+        [{ label: 'Отмена' }, { label: 'Подтвердить', primary: true, onclick: () => act(path, p, { ...body, password: pw.value, totp: code.value }, label) }]);
+      return;
+    }
+    const res = r.results[0];
+    if (!res.ok) throw new Error(res.error);
+    toast(`${label}: PID ${p.pid}`); setTimeout(tick, 400);
+  };
   const signal = (p, sig, label) => () => {
-    const go = async () => { await api('POST', `/processes/${p.pid}/signal`, { signal: sig }); toast(`${label}: PID ${p.pid}`); setTimeout(tick, 400); };
+    const go = () => act('/processes/signal', p, { signal: sig }, label);
     if (sig === 'KILL' || sig === 'TERM') confirmBox(`${sig === 'KILL' ? 'Принудительно убить' : 'Завершить'} процесс ${p.pid} (${p.name})? Несохранённые данные программы могут пропасть.`, go, sig === 'KILL' ? 'Убить' : 'Завершить');
     else guard(go)();
   };
-  const niceDlg = p => { const n = h('input', { type: 'number', min: -20, max: 19, value: p.nice }); modal('Приоритет PID ' + p.pid, h('div', {}, h('p', { class: 'muted small' }, 'Nice от -20 (самый высокий приоритет) до 19 (самый низкий). 0 — обычный.'), field('Nice', n)), [{ label: 'Отмена' }, { label: 'Применить', primary: true, onclick: async () => { await api('POST', `/processes/${p.pid}/nice`, { nice: +n.value }); setTimeout(tick, 400); } }]); };
+  const niceDlg = p => { const n = h('input', { type: 'number', min: -20, max: 19, value: p.nice }); modal('Приоритет PID ' + p.pid, h('div', {}, h('p', { class: 'muted small' }, 'Nice от -20 (самый высокий приоритет) до 19 (самый низкий). 0 — обычный.'), field('Nice', n)), [{ label: 'Отмена' }, { label: 'Применить', primary: true, onclick: () => act('/processes/nice', p, { nice: +n.value }, 'Приоритет изменён') }]); };
   function draw() {
     drawHead();
     const list = rows(), cur = data.procs.find(p => p.pid === sel);
     bar.replaceChildren(cur ? h('div', { class: 'card pactions' }, h('div', { class: 'grow' }, h('b', {}, 'PID ' + cur.pid + ' · ' + cur.name), h('div', { class: 'small muted ellipsis' }, cur.user + ' · ' + cur.cmd)),
-      h('div', { class: 'row' }, h('button', { class: 'sm', onclick: signal(cur, 'TERM', 'Завершить') }, 'Завершить'), h('button', { class: 'sm danger', onclick: signal(cur, 'KILL', 'Убить') }, 'Убить'),
-        h('button', { class: 'sm', title: 'SIGHUP — многие службы перечитывают конфиг', onclick: signal(cur, 'HUP', 'HUP') }, 'Перечитать'),
-        h('button', { class: 'sm', onclick: signal(cur, cur.state === 'T' ? 'CONT' : 'STOP', cur.state === 'T' ? 'Продолжить' : 'Пауза') }, cur.state === 'T' ? 'Продолжить' : 'Приостановить'),
-        h('button', { class: 'sm', onclick: () => niceDlg(cur) }, 'Приоритет'), h('button', { class: 'sm', onclick: () => { sel = 0; draw(); } }, '✕'))) : '');
+      cur.guard === 'no' ? h('div', { class: 'row' }, h('span', { class: 'muted small' }, 'Защищён: системный процесс, поток ядра или сама панель'), h('button', { class: 'sm', onclick: () => { sel = 0; draw(); } }, '✕'))
+        : h('div', { class: 'row' }, cur.guard === 'danger' ? badge('системный', 'warn', 'Потребуется пароль') : null,
+          h('button', { class: 'sm', onclick: signal(cur, 'TERM', 'Завершить') }, 'Завершить'), h('button', { class: 'sm danger', onclick: signal(cur, 'KILL', 'Убить') }, 'Убить'),
+          h('button', { class: 'sm', title: 'SIGHUP — многие службы перечитывают конфиг', onclick: signal(cur, 'HUP', 'HUP') }, 'Перечитать'),
+          h('button', { class: 'sm', onclick: signal(cur, cur.state === 'T' ? 'CONT' : 'STOP', cur.state === 'T' ? 'Продолжить' : 'Пауза') }, cur.state === 'T' ? 'Продолжить' : 'Приостановить'),
+          h('button', { class: 'sm', onclick: () => niceDlg(cur) }, 'Приоритет'), h('button', { class: 'sm', onclick: () => { sel = 0; draw(); } }, '✕'))) : '');
     const arrow = k => k === sortKey ? (sortDir < 0 ? ' ▼' : ' ▲') : '';
     const th = COLS.map(([k, l, c]) => h('th', { class: 'sortable ' + c, onclick: () => { if (sortKey === k) sortDir = -sortDir; else { sortKey = k; sortDir = k === 'pid' || k === 'user' || k === 'cmd' ? 1 : -1; } draw(); } }, l + arrow(k)));
     const shown = list.slice(0, 500);

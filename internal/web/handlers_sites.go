@@ -393,12 +393,8 @@ func (a *App) handleNginxTest(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleNginxReload(w http.ResponseWriter, r *http.Request) {
-	if out, err := a.Nginx.Test(r.Context()); err != nil {
-		fail(w, 400, "nginx -t: "+out)
-		return
-	}
-	if err := a.Nginx.Reload(r.Context()); err != nil {
-		fail(w, 500, err.Error())
+	if err := a.Nginx.ReloadChecked(r.Context()); err != nil {
+		fail(w, 400, err.Error())
 		return
 	}
 	a.audit(r, "nginx.reload", "")

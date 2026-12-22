@@ -27,6 +27,8 @@ type Proc struct {
 	CPUTime float64 `json:"cpu_time"` // секунды
 	Age     float64 `json:"age"`      // секунды с запуска
 	Kernel  bool    `json:"kernel"`
+	Start   uint64  `json:"start"`           // момент запуска в тиках: вместе с PID однозначно задаёт процесс
+	Guard   string  `json:"guard,omitempty"` // "no" — трогать нельзя, "danger" — только с паролем
 }
 
 type ProcList struct {
@@ -77,7 +79,12 @@ func cpuTotals() (total uint64, cpus int) {
 			continue
 		}
 		if f[0] == "cpu" {
-			for _, v := range f[1:] {
+			// guest и guest_nice уже входят в user и nice — берём только первые 8 полей
+			vals := f[1:]
+			if len(vals) > 8 {
+				vals = vals[:8]
+			}
+			for _, v := range vals {
 				n, _ := strconv.ParseUint(v, 10, 64)
 				total += n
 			}
@@ -170,6 +177,8 @@ func (p *ProcMonitor) List() (ProcList, error) {
 		if pr.Cmd == "" {
 			pr.Kernel, pr.Cmd = true, "["+pr.Name+"]"
 		}
+		pr.Start = num(19)
+		pr.Guard = guardOf(pid, ppid, pr.Name, pr.Kernel)
 		if memTotal > 0 {
 			pr.Mem = float64(pr.RSS) / float64(memTotal) * 100
 		}
@@ -190,45 +199,121 @@ func (p *ProcMonitor) List() (ProcList, error) {
 
 var signals = map[string]syscall.Signal{
 	"TERM": syscall.SIGTERM, "KILL": syscall.SIGKILL, "HUP": syscall.SIGHUP, "INT": syscall.SIGINT,
-	"STOP": syscall.SIGSTOP, "CONT": syscall.SIGCONT, "USR1": syscall.SIGUSR1, "USR2": syscall.SIGUSR2,
+	"QUIT": syscall.SIGQUIT, "STOP": syscall.SIGSTOP, "CONT": syscall.SIGCONT, "USR1": syscall.SIGUSR1, "USR2": syscall.SIGUSR2,
 }
 
-func processCheck(pid int) error {
-	if pid <= 1 {
-		return fmt.Errorf("системный процесс трогать нельзя")
+// guardOf: насколько опасно трогать процесс.
+func guardOf(pid, ppid int, name string, kernel bool) string {
+	switch {
+	case pid <= 1 || kernel || pid == os.Getpid():
+		return "no"
+	case name == "sshd" || strings.HasPrefix(name, "systemd") || name == "dbus-daemon":
+		return "danger"
+	case ppid == 1 && (name == "nginx" || name == "mariadbd" || name == "mysqld" || name == "postgres" || strings.HasPrefix(name, "php-fpm")):
+		return "danger" // главный процесс службы: лучше перезапускать службу
 	}
-	if pid == os.Getpid() {
-		return fmt.Errorf("это сама панель: используйте перезапуск службы или обновление")
-	}
-	cl, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	return ""
+}
+
+// Target — процесс, выбранный на экране.
+type Target struct {
+	PID   int    `json:"pid"`
+	Start uint64 `json:"start"`
+}
+
+// pidfd_open и pidfd_send_signal: номера одинаковы на всех архитектурах.
+const (
+	sysPidfdSendSignal = 424
+	sysPidfdOpen       = 434
+)
+
+func readStat(pid int) (name string, ppid int, start uint64, err error) {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
-		return fmt.Errorf("процесс %d не найден", pid)
+		return "", 0, 0, fmt.Errorf("процесс уже завершён")
 	}
-	if len(cl) == 0 {
-		return fmt.Errorf("потоки ядра трогать нельзя")
+	s := string(raw)
+	lp, rp := strings.IndexByte(s, '('), strings.LastIndexByte(s, ')')
+	if lp < 0 || rp < lp || rp+2 > len(s) {
+		return "", 0, 0, fmt.Errorf("не удалось прочитать процесс")
+	}
+	f := strings.Fields(s[rp+2:])
+	if len(f) < 20 {
+		return "", 0, 0, fmt.Errorf("не удалось прочитать процесс")
+	}
+	ppid, _ = strconv.Atoi(f[1])
+	start, _ = strconv.ParseUint(f[19], 10, 64)
+	return s[lp+1 : rp], ppid, start, nil
+}
+
+// Inspect проверяет, что цель — тот же процесс, и возвращает его имя и уровень защиты.
+func Inspect(t Target) (name, guard string, err error) {
+	if t.PID <= 1 {
+		return "", "no", fmt.Errorf("системный процесс трогать нельзя")
+	}
+	name, ppid, start, err := readStat(t.PID)
+	if err != nil {
+		return "", "", err
+	}
+	if start != t.Start {
+		return name, "", fmt.Errorf("процесс уже завершён, номер %d занят другим", t.PID)
+	}
+	cl, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", t.PID))
+	if err != nil {
+		return name, "", fmt.Errorf("процесс уже завершён")
+	}
+	guard = guardOf(t.PID, ppid, name, len(cl) == 0)
+	if guard == "no" {
+		if t.PID == os.Getpid() {
+			return name, guard, fmt.Errorf("это сама панель: используйте перезапуск службы")
+		}
+		return name, guard, fmt.Errorf("системный процесс или поток ядра трогать нельзя")
+	}
+	return name, guard, nil
+}
+
+// pin удерживает процесс дескриптором: после этого номер не может перейти к другому.
+func pin(t Target) (int, error) {
+	fd, _, errno := syscall.Syscall(sysPidfdOpen, uintptr(t.PID), 0, 0)
+	if errno != 0 {
+		return -1, fmt.Errorf("pidfd_open: %w", errno)
+	}
+	if _, _, err := Inspect(t); err != nil {
+		syscall.Close(int(fd))
+		return -1, err
+	}
+	return int(fd), nil
+}
+
+// Signal отправляет сигнал именно тому процессу, который видел пользователь.
+func Signal(t Target, name string) error {
+	sig, ok := signals[strings.TrimPrefix(strings.ToUpper(name), "SIG")]
+	if !ok {
+		return fmt.Errorf("неизвестный сигнал %q", name)
+	}
+	if _, _, err := Inspect(t); err != nil {
+		return err
+	}
+	fd, err := pin(t)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(fd)
+	if _, _, errno := syscall.Syscall6(sysPidfdSendSignal, uintptr(fd), uintptr(sig), 0, 0, 0, 0); errno != 0 {
+		return errno
 	}
 	return nil
 }
 
-// Signal отправляет сигнал процессу.
-func Signal(pid int, name string) error {
-	sig, ok := signals[strings.ToUpper(strings.TrimPrefix(strings.ToUpper(name), "SIG"))]
-	if !ok {
-		return fmt.Errorf("неизвестный сигнал %q", name)
-	}
-	if err := processCheck(pid); err != nil {
-		return err
-	}
-	return syscall.Kill(pid, sig)
-}
-
 // Renice меняет приоритет (nice от -20 до 19).
-func Renice(pid, nice int) error {
+func Renice(t Target, nice int) error {
 	if nice < -20 || nice > 19 {
 		return fmt.Errorf("nice должен быть от -20 до 19")
 	}
-	if err := processCheck(pid); err != nil {
+	fd, err := pin(t)
+	if err != nil {
 		return err
 	}
-	return syscall.Setpriority(syscall.PRIO_PROCESS, pid, nice)
+	defer syscall.Close(fd)
+	return syscall.Setpriority(syscall.PRIO_PROCESS, t.PID, nice)
 }
