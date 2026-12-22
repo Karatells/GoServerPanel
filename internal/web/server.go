@@ -374,6 +374,9 @@ func (a *App) Handler() http.Handler {
 	r("GET /api/processes", lvlAdmin, a.handleProcesses)
 	r("POST /api/processes/signal", lvlAdmin, a.handleProcSignal)
 	r("POST /api/processes/nice", lvlAdmin, a.handleProcNice)
+	r("GET /api/processes/{pid}", lvlAdmin, a.handleProcDetail)
+	r("POST /api/processes/{pid}/reveal", lvlAdmin, a.handleProcReveal)
+	r("GET /api/processes/{pid}/journal", lvlAdmin, a.handleProcJournal)
 
 	r("GET /api/php", lvlAny, a.handlePHPVersions)
 	r("POST /api/php/{ver}/install", lvlWrite, a.handlePHPInstall)

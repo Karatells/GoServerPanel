@@ -29,13 +29,21 @@ type Proc struct {
 	Kernel  bool    `json:"kernel"`
 	Start   uint64  `json:"start"`           // момент запуска в тиках: вместе с PID однозначно задаёт процесс
 	Guard   string  `json:"guard,omitempty"` // "no" — трогать нельзя, "danger" — только с паролем
+	PR      int     `json:"pr"`
+	Virt    uint64  `json:"virt"`
+	Shr     uint64  `json:"shr"`
+	Unit    string  `json:"unit,omitempty"`  // служба systemd
+	Read    float64 `json:"read"`            // байт/с с диска
+	Write   float64 `json:"write"`           // байт/с на диск
+	Ports   []int   `json:"ports,omitempty"` // слушаемые порты
 }
 
 type ProcList struct {
-	Procs   []Proc `json:"procs"`
-	CPUs    int    `json:"cpus"`
-	Running int    `json:"running"`
-	Threads int    `json:"threads"`
+	Procs   []Proc  `json:"procs"`
+	CPUs    int     `json:"cpus"`
+	Running int     `json:"running"`
+	Threads int     `json:"threads"`
+	Sys     SysInfo `json:"sys"`
 }
 
 type ProcMonitor struct {
@@ -46,6 +54,20 @@ type ProcMonitor struct {
 	last      ProcList
 	users     map[uint32]string
 	usersAt   time.Time
+
+	Root      string // корень procfs, по умолчанию /proc (для тестов)
+	prevIO    map[int][2]uint64
+	prevCores [][2]uint64
+	prevNet   [2]uint64
+	prevDisk  [2]uint64
+	lastPorts bool
+}
+
+func (p *ProcMonitor) root() string {
+	if p.Root != "" {
+		return p.Root
+	}
+	return "/proc"
 }
 
 const clkTck = 100 // USER_HZ на всех поддерживаемых платформах Linux
@@ -68,119 +90,96 @@ func (p *ProcMonitor) loadUsers() {
 	}
 }
 
-func cpuTotals() (total uint64, cpus int) {
-	b, err := os.ReadFile("/proc/stat")
-	if err != nil {
-		return 0, 1
-	}
-	for _, l := range strings.Split(string(b), "\n") {
-		f := strings.Fields(l)
-		if len(f) < 2 || !strings.HasPrefix(f[0], "cpu") {
-			continue
-		}
-		if f[0] == "cpu" {
-			// guest и guest_nice уже входят в user и nice — берём только первые 8 полей
-			vals := f[1:]
-			if len(vals) > 8 {
-				vals = vals[:8]
-			}
-			for _, v := range vals {
-				n, _ := strconv.ParseUint(v, 10, 64)
-				total += n
-			}
-		} else {
-			cpus++
-		}
-	}
-	if cpus == 0 {
-		cpus = 1
-	}
-	return
-}
-
-// List возвращает текущие процессы. CPU считается по разнице между двумя вызовами;
-// слишком частые вызовы получают прошлый результат.
-func (p *ProcMonitor) List() (ProcList, error) {
+// List возвращает текущие процессы. CPU и скорости считаются по разнице между двумя
+// вызовами; слишком частые вызовы получают прошлый результат. ports — собрать
+// слушаемые порты (это заметно дороже остального).
+func (p *ProcMonitor) List(ports bool) (ProcList, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.last.Procs != nil && time.Since(p.prevAt) < 700*time.Millisecond {
+	if p.last.Procs != nil && time.Since(p.prevAt) < 700*time.Millisecond && (p.lastPorts || !ports) {
 		return p.last, nil
 	}
-	ents, err := os.ReadDir("/proc")
+	root := p.root()
+	ents, err := os.ReadDir(root)
 	if err != nil {
 		return ProcList{}, err
 	}
 	p.loadUsers()
-	total, cpus := cpuTotals()
-	var memTotal uint64
-	if b, err := os.ReadFile("/proc/meminfo"); err == nil {
-		for _, l := range strings.Split(string(b), "\n") {
-			if strings.HasPrefix(l, "MemTotal:") {
-				f := strings.Fields(l)
-				if len(f) > 1 {
-					n, _ := strconv.ParseUint(f[1], 10, 64)
-					memTotal = n * 1024
-				}
-			}
-		}
-	}
-	var uptime float64
-	if b, err := os.ReadFile("/proc/uptime"); err == nil {
-		uptime, _ = strconv.ParseFloat(strings.Fields(string(b) + " ")[0], 64)
-	}
+	total, cpus, cores := p.cpuTotals()
+	sys := p.sysInfo(cores, time.Since(p.prevAt))
+	elapsed := time.Since(p.prevAt).Seconds()
 	dTotal := float64(0)
 	if p.prevTotal != 0 && total > p.prevTotal {
 		dTotal = float64(total - p.prevTotal)
 	}
+	var listen map[string]int
+	if ports {
+		listen = listenInodes(root)
+	}
 	page := uint64(os.Getpagesize())
-	cur := map[int]uint64{}
-	out := ProcList{CPUs: cpus, Procs: []Proc{}}
+	cur, curIO := map[int]uint64{}, map[int][2]uint64{}
+	out := ProcList{CPUs: cpus, Procs: []Proc{}, Sys: sys}
 	for _, e := range ents {
 		pid, err := strconv.Atoi(e.Name())
 		if err != nil {
 			continue
 		}
-		dir := "/proc/" + e.Name()
+		dir := root + "/" + e.Name()
 		raw, err := os.ReadFile(dir + "/stat")
 		if err != nil {
 			continue // процесс уже завершился
 		}
-		s := string(raw)
-		lp, rp := strings.IndexByte(s, '('), strings.LastIndexByte(s, ')')
-		if lp < 0 || rp < lp || rp+2 > len(s) {
+		st, ok := parseStat(string(raw))
+		if !ok {
 			continue
 		}
-		f := strings.Fields(s[rp+2:])
-		if len(f) < 22 {
-			continue
-		}
-		num := func(i int) uint64 { n, _ := strconv.ParseUint(f[i], 10, 64); return n }
-		ppid, _ := strconv.Atoi(f[1])
+		num := func(i int) uint64 { n, _ := strconv.ParseUint(st.f[i], 10, 64); return n }
+		ppid, _ := strconv.Atoi(st.f[1])
 		ticks := num(11) + num(12)
-		nice, _ := strconv.Atoi(f[16])
-		pr := Proc{PID: pid, PPID: ppid, Name: s[lp+1 : rp], State: f[0], Nice: nice, Threads: int(num(17)),
-			RSS: num(21) * page, CPUTime: float64(ticks) / clkTck, Age: uptime - float64(num(19))/clkTck}
+		pri, _ := strconv.Atoi(st.f[15])
+		nice, _ := strconv.Atoi(st.f[16])
+		pr := Proc{PID: pid, PPID: ppid, Name: st.name, State: st.f[0], PR: pri, Nice: nice, Threads: int(num(17)),
+			Start: num(19), Virt: num(20), RSS: num(21) * page, CPUTime: float64(ticks) / clkTck,
+			Age: sys.uptime - float64(num(19))/clkTck}
 		if pr.Age < 0 {
 			pr.Age = 0
 		}
-		if st, err := os.Stat(dir); err == nil {
-			if sys, ok := st.Sys().(*syscall.Stat_t); ok {
-				pr.User = p.users[sys.Uid]
+		if fi, err := os.Stat(dir); err == nil {
+			if u, ok := fi.Sys().(*syscall.Stat_t); ok {
+				pr.User = p.users[u.Uid]
 				if pr.User == "" {
-					pr.User = strconv.Itoa(int(sys.Uid))
+					pr.User = strconv.Itoa(int(u.Uid))
 				}
 			}
 		}
 		if cl, err := os.ReadFile(dir + "/cmdline"); err == nil && len(cl) > 0 {
-			pr.Cmd = strings.TrimSpace(strings.ReplaceAll(strings.TrimRight(string(cl), "\x00"), "\x00", " "))
+			pr.Cmd = clip(MaskSecrets(strings.TrimRight(string(cl), "\x00")), 600)
 		}
 		if pr.Cmd == "" {
 			pr.Kernel, pr.Cmd = true, "["+pr.Name+"]"
 		}
-		pr.Start = num(19)
 		pr.Guard = guardOf(pid, ppid, pr.Name, pr.Kernel)
-		if memTotal > 0 {
-			pr.Mem = float64(pr.RSS) / float64(memTotal) * 100
+		if b, err := os.ReadFile(dir + "/statm"); err == nil {
+			if f := strings.Fields(string(b)); len(f) > 2 {
+				n, _ := strconv.ParseUint(f[2], 10, 64)
+				pr.Shr = n * page
+			}
+		}
+		if b, err := os.ReadFile(dir + "/cgroup"); err == nil {
+			pr.Unit = unitOf(string(b))
+		}
+		if b, err := os.ReadFile(dir + "/io"); err == nil {
+			io := [2]uint64{field(b, "read_bytes:"), field(b, "write_bytes:")}
+			curIO[pid] = io
+			if old, ok := p.prevIO[pid]; ok && elapsed > 0 && io[0] >= old[0] && io[1] >= old[1] {
+				pr.Read, pr.Write = float64(io[0]-old[0])/elapsed, float64(io[1]-old[1])/elapsed
+			}
+		}
+		if len(listen) > 0 {
+			pr.Ports = portsOf(dir, listen)
+		}
+		if sys.MemTotal > 0 {
+			pr.Mem = float64(pr.RSS) / float64(sys.MemTotal) * 100
 		}
 		cur[pid] = ticks
 		if old, ok := p.prev[pid]; ok && dTotal > 0 && ticks >= old {
@@ -193,7 +192,7 @@ func (p *ProcMonitor) List() (ProcList, error) {
 		out.Procs = append(out.Procs, pr)
 	}
 	sort.Slice(out.Procs, func(i, j int) bool { return out.Procs[i].PID < out.Procs[j].PID })
-	p.prev, p.prevTotal, p.prevAt, p.last = cur, total, time.Now(), out
+	p.prev, p.prevIO, p.prevTotal, p.prevAt, p.last, p.lastPorts = cur, curIO, total, time.Now(), out, ports
 	return out, nil
 }
 

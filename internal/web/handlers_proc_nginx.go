@@ -3,6 +3,7 @@ package web
 import (
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -15,7 +16,7 @@ import (
 // ---------- процессы ----------
 
 func (a *App) handleProcesses(w http.ResponseWriter, r *http.Request) {
-	l, err := a.procMon.List()
+	l, err := a.procMon.List(r.URL.Query().Get("ports") == "1")
 	if err != nil {
 		fail(w, 500, err.Error())
 		return
@@ -38,6 +39,73 @@ type procResult struct {
 }
 
 const elevateFor = 5 * time.Minute
+
+func procTarget(w http.ResponseWriter, r *http.Request) (system.Target, bool) {
+	pid, err1 := strconv.Atoi(r.PathValue("pid"))
+	start, err2 := strconv.ParseUint(r.URL.Query().Get("start"), 10, 64)
+	if err1 != nil || err2 != nil || pid <= 0 {
+		fail(w, 400, "некорректный PID")
+		return system.Target{}, false
+	}
+	return system.Target{PID: pid, Start: start}, true
+}
+
+func (a *App) handleProcDetail(w http.ResponseWriter, r *http.Request) {
+	t, ok := procTarget(w, r)
+	if !ok {
+		return
+	}
+	d, err := a.procMon.Details(t, false)
+	if err != nil {
+		fail(w, 404, err.Error())
+		return
+	}
+	writeJSON(w, 200, d)
+}
+
+// handleProcReveal — та же карточка без скрытия секретов, только после пароля.
+func (a *App) handleProcReveal(w http.ResponseWriter, r *http.Request) {
+	t, ok := procTarget(w, r)
+	if !ok {
+		return
+	}
+	var in procRequest
+	if !decode(w, r, &in) || !a.elevate(w, r, in.Password, in.TOTP) {
+		return
+	}
+	d, err := a.procMon.Details(t, true)
+	if err != nil {
+		fail(w, 404, err.Error())
+		return
+	}
+	a.audit(r, "process.reveal", fmt.Sprintf("%d %s", t.PID, d.Name))
+	writeJSON(w, 200, d)
+}
+
+// handleProcJournal — последние строки журнала службы процесса.
+func (a *App) handleProcJournal(w http.ResponseWriter, r *http.Request) {
+	t, ok := procTarget(w, r)
+	if !ok {
+		return
+	}
+	d, err := a.procMon.Details(t, false)
+	if err != nil {
+		fail(w, 404, err.Error())
+		return
+	}
+	if d.Unit == "" || !unitNameRe.MatchString(d.Unit) {
+		writeJSON(w, 200, map[string]any{"log": ""})
+		return
+	}
+	out, err := a.Run.Query(r.Context(), "journalctl", "-u", d.Unit+".service", "-n", "200", "--no-pager", "-o", "short-iso")
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"log": system.MaskSecrets(out)})
+}
+
+var unitNameRe = regexp.MustCompile(`^[A-Za-z0-9@_.\\:-]{1,128}$`)
 
 // elevate проверяет повторный ввод пароля для действий над критичными процессами.
 // Подтверждение действует пять минут для этого пользователя и адреса.
