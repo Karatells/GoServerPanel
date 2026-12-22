@@ -259,3 +259,13 @@ pre.diff .add { background: color-mix(in srgb, var(--ok) 28%, transparent); }
 pre.diff .del { background: color-mix(in srgb, var(--err) 30%, transparent); }
 pre.diff .skip { opacity: .5; }
 .overlay.pending { z-index: 15; }
+
+details.section { border: 1px solid var(--border); border-radius: 10px; margin: 8px 0; padding: 0 12px; }
+details.section summary { cursor: pointer; font-weight: 600; padding: 10px 0; }
+details.section[open] summary { margin-bottom: 6px; }
+.setting { min-width: 0; margin-bottom: 8px; }
+.setting.dirty input, .setting.dirty select { border-color: var(--accent); }
+.origin.set { color: var(--ok); }
+.origin.new { color: var(--accent); font-weight: 600; }
+.actions-bar { align-items: center; margin-top: 10px; }
+p.warn { color: var(--warn); }

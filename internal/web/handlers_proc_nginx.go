@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -246,7 +247,8 @@ func (a *App) handleNginxSettingsGet(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "nginx.conf: "+err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"values": nginx.ReadSettings(c)})
+	writeJSON(w, 200, map[string]any{"values": nginx.ReadSettings(c), "fields": nginx.Registry, "presets": nginx.Presets,
+		"external": a.Nginx.External(), "cpus": runtime.NumCPU()})
 }
 
 func (a *App) handleNginxSettingsPut(w http.ResponseWriter, r *http.Request) {
@@ -257,8 +259,13 @@ func (a *App) handleNginxSettingsPut(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in) {
 		return
 	}
+	diff := []nginx.DiffLine{}
 	out, err := a.Nginx.EditConf(a.nginxNote(r, "общие настройки", true), "nginx.conf", func(c string) (string, error) {
-		return nginx.ApplySettings(c, in.Values)
+		next, err := nginx.ApplySettings(c, in.Values)
+		if err == nil {
+			diff = append(diff, nginx.Diff(c, next)...)
+		}
+		return next, err
 	}, in.Check)
 	if err != nil {
 		fail(w, 400, err.Error())
@@ -267,7 +274,7 @@ func (a *App) handleNginxSettingsPut(w http.ResponseWriter, r *http.Request) {
 	if !in.Check {
 		a.audit(r, "nginx.settings", "")
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "output": out, "pending": a.Nginx.PendingChange()})
+	writeJSON(w, 200, map[string]any{"ok": true, "output": out, "diff": diff, "pending": a.Nginx.PendingChange()})
 }
 
 // ---------- история конфигурации ----------

@@ -927,16 +927,77 @@ function simpleTerm(holder, send) {
 }
 
 // ---------- Веб-сервер (nginx) ----------
-const NGX_FIELDS = [
-  ['worker_processes', 'Рабочие процессы', 'auto', 'auto — по числу ядер процессора', 'text'],
-  ['worker_connections', 'Соединений на процесс', '768', 'Сколько клиентов один процесс обслуживает одновременно', 'text'],
-  ['worker_rlimit_nofile', 'Лимит открытых файлов', '', 'Поднимите вместе с числом соединений (обычно в 2 раза больше)', 'text'],
-  ['keepalive_timeout', 'Keep-alive, сек', '65', 'Сколько держать соединение открытым после ответа', 'text'],
-  ['client_max_body_size', 'Максимальный размер запроса', '1m', 'Общий лимит для загрузок; у сайта может быть свой', 'text'],
-  ['server_tokens', 'Версия nginx в ответах', 'on', 'Выключите, чтобы не показывать версию сервера', 'onoff'],
-  ['gzip', 'Сжатие gzip', 'off', 'Экономит трафик, немного нагружает процессор', 'onoff'],
-  ['gzip_comp_level', 'Уровень сжатия (1–9)', '1', 'Чем выше, тем меньше трафика и больше нагрузка', 'text'],
-];
+function diffLines(lines) {
+  return h('pre', { class: 'log diff' }, (lines || []).map(l => h('div', { class: l.op === '+' ? 'add' : l.op === '-' ? 'del' : l.op === '@' ? 'skip' : '' }, (l.op === '@' ? '' : l.op + ' ') + l.text)));
+}
+
+// Форма общих настроек строится по реестру директив, который присылает сервер.
+async function settingsTab(body) {
+  const r = await api('GET', '/nginx/settings'), cur = r.values, inputs = {}, rows = {};
+  const card = h('div', { class: 'card' }), res = h('div'), warn = h('p', { class: 'warn small' });
+  const values = () => Object.fromEntries(r.fields.map(f => [f.key, inputs[f.key].value.trim()]));
+  const changedKeys = () => r.fields.filter(f => inputs[f.key].value.trim() !== (cur[f.key] || '')).map(f => f.key);
+  const counter = h('span', { class: 'muted small' });
+  const mark = () => {
+    for (const f of r.fields) {
+      const v = inputs[f.key].value.trim(), dirty = v !== (cur[f.key] || ''), o = rows[f.key].querySelector('.origin');
+      rows[f.key].classList.toggle('dirty', dirty);
+      o.textContent = r.external[f.key] ? 'задано в ' + r.external[f.key] : dirty ? (v ? 'изменено' : 'будет убрано') : v ? 'задано в nginx.conf' : 'по умолчанию' + (f.default ? ': ' + f.default : '');
+      o.className = 'origin' + (dirty ? ' new' : v || r.external[f.key] ? ' set' : '');
+    }
+    const n = changedKeys().length;
+    counter.textContent = n ? 'Изменено настроек: ' + n : 'Изменений нет';
+    const conns = +inputs.worker_connections.value || 768, limit = +inputs.worker_rlimit_nofile.value;
+    warn.textContent = conns > 1024 && !limit ? 'Соединений больше 1024, а «Лимит открытых файлов» не задан: системный лимит обычно 1024.'
+      : limit && limit < conns ? 'Лимит открытых файлов меньше числа соединений на процесс.' : '';
+  };
+  const control = f => {
+    const v = cur[f.key] || '';
+    if (f.options) return h('select', { name: f.key, onchange: mark }, ['', ...new Set([...f.options, ...(v ? [v] : [])])].map(o => h('option', { value: o, selected: o === v }, o === '' ? 'не задано' : o === 'on' ? 'включено' : o === 'off' ? 'выключено' : o)));
+    return h('input', { name: f.key, value: v, placeholder: f.default ? 'по умолчанию: ' + f.default : 'не задано', oninput: mark, autocapitalize: 'none', spellcheck: false });
+  };
+  const sections = [...new Set(r.fields.map(f => f.section))].map((name, i) => {
+    const grid = h('div', { class: 'grid' }, r.fields.filter(f => f.section === name).map(f => {
+      inputs[f.key] = control(f);
+      if (r.external[f.key]) inputs[f.key].disabled = true;
+      return rows[f.key] = h('div', { class: 'setting', 'data-key': f.key }, field(f.title, inputs[f.key], f.help), h('div', { class: 'small mono muted' }, f.key, ' · ', h('span', { class: 'origin' })));
+    }));
+    return h('details', { class: 'section', open: i === 0 }, h('summary', {}, name), grid);
+  });
+  const search = h('input', { class: 'wide-filter', placeholder: 'Найти настройку: gzip, таймаут, TLS…', oninput: () => {
+    const q = search.value.trim().toLowerCase();
+    for (const d of sections) {
+      let any = false;
+      for (const el of d.querySelectorAll('.setting')) { const hit = !q || (el.textContent + ' ' + d.firstChild.textContent).toLowerCase().includes(q); el.style.display = hit ? '' : 'none'; any = any || hit; }
+      d.style.display = any ? '' : 'none';
+      if (q) d.open = any;
+    }
+  } });
+  const preset = p => () => {
+    let n = 0;
+    for (const [k, v] of Object.entries(p.values)) if (inputs[k] && !inputs[k].disabled && inputs[k].value !== v) { inputs[k].value = v; n++; }
+    mark();
+    for (const d of sections) if (d.querySelector('.setting.dirty')) d.open = true;
+    res.replaceChildren(h('p', { class: 'small' }, n ? `Пресет «${p.title}» заполнил ${n} полей. ${p.help} Ничего не применено: нажмите «Проверить», чтобы увидеть изменения в файле.` : 'Значения уже совпадают с пресетом.'));
+  };
+  const send = check => guard(async () => {
+    res.replaceChildren();
+    try {
+      const out = await api('PUT', '/nginx/settings', { values: values(), check });
+      const d = out.diff.length ? diffLines(out.diff) : h('p', { class: 'muted small' }, 'Файл не меняется.');
+      if (check) { res.replaceChildren(h('pre', { class: 'log okbox' }, 'nginx -t: конфигурация корректна, файл не менялся'), d); return; }
+      toast('Применено: nginx -t пройден, nginx перезагружен');
+      await settingsTab(body);
+      checkPending();
+    } catch (e) { res.replaceChildren(h('pre', { class: 'log errbox' }, e.message)); }
+  });
+  card.append(h('p', { class: 'muted small' }, 'Настройки из nginx.conf. Пустое поле — директивы нет и действует значение nginx. Каждое сохранение попадает в «Историю».'),
+    h('div', { class: 'chips' }, h('span', { class: 'muted small' }, 'Пресет:'), r.presets.map(p => h('button', { class: 'sm', title: p.help, onclick: preset(p) }, p.title))),
+    search, sections, warn,
+    h('div', { class: 'row actions-bar' }, counter, h('button', { onclick: send(true) }, 'Проверить'), h('button', { class: 'primary', onclick: send(false) }, 'Сохранить и применить')), res);
+  body.replaceChildren(card);
+  mark();
+}
 
 async function pageWebServer(main, sub) {
   const tab = ['conf', 'files', 'sites', 'history'].includes(sub) ? sub : 'settings';
@@ -949,17 +1010,9 @@ async function pageWebServer(main, sub) {
   const n = await api('GET', '/nginx');
   if (!n.installed) { body.append(empty('server', 'nginx не установлен', 'Установите его на странице «Мои сайты».', h('a', { class: 'btn primary', href: '#sites' }, 'К сайтам'))); return; }
   if (tab === 'settings') {
-    const cur = (await api('GET', '/nginx/settings')).values, inputs = {};
-    const grid = h('div', { class: 'grid' }, NGX_FIELDS.map(([k, label, def, hint, kind]) => {
-      inputs[k] = kind === 'onoff' ? h('select', { name: k }, [['', 'по умолчанию (' + def + ')'], ['on', 'включено'], ['off', 'выключено']].map(([v, l]) => h('option', { value: v, selected: v === cur[k] }, l)))
-        : h('input', { name: k, value: cur[k] || '', placeholder: def ? 'по умолчанию: ' + def : 'не задано' });
-      return field(label + '  (' + k + ')', inputs[k], hint);
-    }));
-    const values = () => Object.fromEntries(NGX_FIELDS.map(([k]) => [k, inputs[k].value.trim()]));
-    const res = h('div');
-    const send = check => guard(async () => { res.replaceChildren(); try { await api('PUT', '/nginx/settings', { values: values(), check }); if (!check) checkPending(); res.replaceChildren(h('pre', { class: 'log okbox' }, check ? 'nginx -t: конфигурация корректна, файл не менялся' : 'Применено: nginx -t пройден, nginx перезагружен')); } catch (e) { res.replaceChildren(h('pre', { class: 'log errbox' }, e.message)); } });
-    body.append(h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Пустое поле — директива удаляется из nginx.conf и действует значение по умолчанию. Прежняя версия nginx.conf сохраняется: на вкладке «nginx.conf» есть кнопка «Вернуть предыдущую».'), grid,
-      h('div', { class: 'row' }, h('button', { onclick: send(true) }, 'Проверить'), h('button', { class: 'primary', onclick: send(false) }, 'Сохранить и применить')), res));
+    const box = h('div');
+    body.append(box);
+    await settingsTab(box);
   } else if (tab === 'conf') {
     const c = await api('GET', '/nginx/file?name=nginx.conf');
     const files = (await api('GET', '/nginx/files')).files, hasBak = (files.find(f => f.name === 'nginx.conf') || {}).has_backup;
@@ -1011,7 +1064,7 @@ async function historyTab(body) {
   const card = h('div', { class: 'card' });
   body.append(card);
   const diffView = files => h('div', {}, files.length ? files.map(f => h('div', {}, h('h3', { class: 'mono' }, f.path),
-    h('pre', { class: 'log diff' }, (f.lines || []).map(l => h('div', { class: l.op === '+' ? 'add' : l.op === '-' ? 'del' : l.op === '@' ? 'skip' : '' }, (l.op === '@' ? '' : l.op + ' ') + l.text))))) : h('p', { class: 'muted' }, 'Различий нет'));
+    diffLines(f.lines))) : h('p', { class: 'muted' }, 'Различий нет'));
   const show = (rev, current) => guard(async () => {
     const d = await api('GET', `/nginx/history/${rev.id}/diff` + (current ? '?current=1' : ''));
     modal(current ? `Что изменилось после версии ${rev.id}` : `Версия ${rev.id}: ${rev.what}`, diffView(d.files), [{ label: 'Закрыть' }], true);

@@ -200,23 +200,6 @@ func atomicWrite(path string, data []byte, mode os.FileMode) error {
 
 // ---------- настройки основного конфига ----------
 
-type Tunable struct {
-	Key   string
-	Block string // "" — главный контекст, иначе events/http
-	Re    *regexp.Regexp
-}
-
-var Tunables = []Tunable{
-	{"worker_processes", "", regexp.MustCompile(`^(auto|\d{1,3})$`)},
-	{"worker_rlimit_nofile", "", regexp.MustCompile(`^\d{3,7}$`)},
-	{"worker_connections", "events", regexp.MustCompile(`^\d{2,6}$`)},
-	{"keepalive_timeout", "http", regexp.MustCompile(`^\d{1,5}[smh]?$`)},
-	{"client_max_body_size", "http", regexp.MustCompile(`^\d{1,5}[kKmMgG]?$`)},
-	{"server_tokens", "http", regexp.MustCompile(`^(on|off)$`)},
-	{"gzip", "http", regexp.MustCompile(`^(on|off)$`)},
-	{"gzip_comp_level", "http", regexp.MustCompile(`^[1-9]$`)},
-}
-
 // blockOf возвращает список директив контекста ("" — главный) и сам блок.
 func blockOf(f *File, block string) (*[]*Node, *Node) {
 	if block == "" {
@@ -230,21 +213,21 @@ func blockOf(f *File, block string) (*[]*Node, *Node) {
 	return nil, nil
 }
 
-// ReadSettings возвращает значения известных директив (пусто — не задано).
+// ReadSettings возвращает значения директив реестра (пусто — не задано).
 func ReadSettings(conf string) map[string]string {
 	out := map[string]string{}
-	for _, t := range Tunables {
-		out[t.Key] = ""
+	for _, d := range Registry {
+		out[d.Key] = ""
 	}
 	f, err := Parse(conf)
 	if err != nil {
 		return out
 	}
-	for _, t := range Tunables {
-		if list, _ := blockOf(f, t.Block); list != nil {
+	for _, d := range Registry {
+		if list, _ := blockOf(f, d.Block); list != nil {
 			for _, n := range *list {
-				if !n.IsBlk && n.Name == t.Key {
-					out[t.Key] = n.Value()
+				if !n.IsBlk && n.Name == d.Key {
+					out[d.Key] = strings.Join(n.Args, " ")
 				}
 			}
 		}
@@ -252,22 +235,24 @@ func ReadSettings(conf string) map[string]string {
 	return out
 }
 
-// ApplySettings меняет, добавляет или удаляет (пустое значение) известные директивы.
+// ApplySettings меняет, добавляет или удаляет (пустое значение) директивы реестра.
+// Значения, совпадающие с текущими, не трогаются.
 func ApplySettings(conf string, vals map[string]string) (string, error) {
 	f, err := Parse(conf)
 	if err != nil {
 		return "", fmt.Errorf("nginx.conf не разбирается: %w", err)
 	}
-	for _, t := range Tunables {
-		v, ok := vals[t.Key]
-		if !ok {
+	cur := ReadSettings(conf)
+	for _, d := range Registry {
+		v, ok := vals[d.Key]
+		if !ok || strings.TrimSpace(v) == strings.TrimSpace(cur[d.Key]) {
 			continue
 		}
 		v = strings.TrimSpace(v)
-		if v != "" && !t.Re.MatchString(v) {
-			return "", fmt.Errorf("недопустимое значение %s: %q", t.Key, v)
+		if v != "" && (strings.ContainsAny(v, "\r\n\t") || !d.re.MatchString(strings.Join(strings.Fields(v), " "))) {
+			return "", fmt.Errorf("недопустимое значение «%s» (%s): %q", d.Title, d.Key, v)
 		}
-		if err := setDirective(f, t.Block, t.Key, v); err != nil {
+		if err := setDirective(f, d.Block, d.Key, strings.Fields(v)); err != nil {
 			return "", err
 		}
 	}
@@ -282,7 +267,8 @@ func keptComments(pre string) string {
 	return strings.TrimRight(pre, " \t\r\n")
 }
 
-func setDirective(f *File, block, key, val string) error {
+func setDirective(f *File, block, key string, args []string) error {
+	val := strings.Join(args, " ")
 	list, owner := blockOf(f, block)
 	if list == nil {
 		if val == "" {
@@ -299,7 +285,7 @@ func setDirective(f *File, block, key, val string) error {
 				continue // дубль или удаление
 			}
 			found = true
-			n.Args, n.seps, n.mid = []string{val}, []string{" "}, ""
+			n.Args, n.seps, n.mid = args, spaces(len(args)), ""
 		}
 		if carry != "" {
 			n.pre, carry = carry+n.pre, ""
@@ -317,7 +303,7 @@ func setDirective(f *File, block, key, val string) error {
 	if found || val == "" {
 		return nil
 	}
-	nn := &Node{Name: key, Args: []string{val}, seps: []string{" "}}
+	nn := &Node{Name: key, Args: args, seps: spaces(len(args))}
 	if owner == nil {
 		// главный контекст: перед первым блоком (events, http)
 		at := len(out)
@@ -348,4 +334,12 @@ func setDirective(f *File, block, key, val string) error {
 	nn.pre = "\n" + indent
 	*list = append([]*Node{nn}, out...)
 	return nil
+}
+
+func spaces(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = " "
+	}
+	return out
 }
