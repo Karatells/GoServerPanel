@@ -65,3 +65,7 @@ func (a *App) handleUpstreamCheck(w http.ResponseWriter, r *http.Request) {
 	_ = conn.Close()
 	writeJSON(w, 200, map[string]any{"ok": true, "message": "порт отвечает за " + time.Since(start).Round(time.Millisecond).String()})
 }
+
+func (a *App) handleNginxForeign(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, 200, a.Nginx.ForeignSites())
+}

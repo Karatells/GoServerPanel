@@ -1192,11 +1192,14 @@ async function pageWebServer(main, sub) {
     await historyTab(body);
   } else {
     const sites = await api('GET', '/sites');
+    const foreignBox = h('div');
+    if (isAdmin()) foreignSites(foreignBox).catch(e => toast(e.message, true));
     body.append(h('div', { class: 'card' }, h('h2', {}, 'Конфигурация доменов'), h('p', { class: 'muted small' }, 'Каждый домен — отдельный файл. «Свои директивы» добавляют строки к сгенерированному конфигу, «Полный конфиг» — правка файла целиком.'),
       table(['Домен', 'Режим', ''], sites.map(s => h('tr', { 'data-domain': s.domain }, h('td', {}, h('b', {}, s.domain)),
         h('td', {}, s.raw_config ? badge('ручной конфиг', 'warn') : s.extra ? badge('свои директивы', 'ok') : badge('генерируется')),
         actionsCell(h('button', { class: 'sm', disabled: !!s.raw_config, title: s.raw_config ? 'У сайта ручной конфиг — правьте его целиком' : '', onclick: () => siteForm(s, () => renderShell(), 'nginx') }, 'Свои директивы'),
           h('button', { class: 'sm primary', onclick: guard(() => siteConfig(s, () => renderShell())) }, 'Полный конфиг')))), 'Сайтов пока нет')));
+    body.append(foreignBox);
   }
 }
 
@@ -1219,6 +1222,21 @@ async function historyTab(body) {
             h('button', { class: 'sm', onclick: () => confirmBox(`Вернуть конфигурацию nginx к версии ${v.id}? Настройки сайтов в панели не меняются: при следующем сохранении сайта его файл будет создан заново.`, async () => { await api('POST', `/nginx/history/${v.id}/restore`); toast('Версия восстановлена'); load(); checkPending(); }, 'Вернуть') }, 'Вернуть')]))), 'История пуста'));
   };
   await load();
+}
+
+async function foreignSites(box) {
+  const list = await api('GET', '/nginx/foreign');
+  const join = v => v.length ? v.join(', ') : '—';
+  const view = f => () => modal(f.path, h('div', {}, h('p', { class: 'muted small' }, 'Только чтение.'), h('pre', { class: 'log' }, f.content),
+    f.names.length ? urlTester(async () => f.content, (f.tls ? 'https://' : 'http://') + (f.names.find(n => /^[a-z0-9.-]+$/i.test(n)) || 'localhost') + '/') : null), [{ label: 'Закрыть' }], true);
+  box.replaceChildren(h('div', { class: 'card' }, h('h2', {}, 'Конфиги, созданные не панелью'),
+    h('p', { class: 'muted small' }, 'Панель их показывает, но не меняет.'),
+    table(['Домены', ['Слушает', 'hide-s'], ['Корень / прокси', 'hide-s'], 'Состояние', ''], list.map(f => h('tr', { 'data-foreign': f.path },
+      h('td', { class: 'wrap' }, h('div', {}, join(f.names)), h('div', { class: 'small muted mono' }, f.path)),
+      h('td', { class: 'small mono hide-s' }, join(f.listen)),
+      h('td', { class: 'small mono hide-s wrap' }, join([...f.roots, ...f.proxies, ...f.php])),
+      h('td', {}, badge(f.enabled ? 'включён' : 'выключен', f.enabled ? 'ok' : ''), f.error ? badge('не разбирается', 'err', f.error) : null),
+      actionsCell(h('button', { class: 'sm', onclick: view(f) }, 'Открыть')))), 'Таких конфигов нет')));
 }
 
 // ---------- Файлы ----------

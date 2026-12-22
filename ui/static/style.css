@@ -272,3 +272,8 @@ p.warn { color: var(--warn); }
 textarea.code.tiny { min-height: 64px; height: 64px; }
 .ok-text { color: var(--ok); }
 .sub.location textarea { width: 100%; }
+.sub.location .row { flex-wrap: wrap; }
+@media (max-width: 820px) {
+  .sub.location > .row:first-child select, .sub.location > select { width: 100%; }
+  .sub.location > .row:first-child input { flex: 1 1 100%; }
+}
