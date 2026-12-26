@@ -312,6 +312,7 @@ const ICONS = {
   terminal: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/>',
   folder: '<path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/>',
   sliders: '<path d="M4 6h8M18 6h2M4 12h2M12 12h8M4 18h10M20 18h0"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>',
+  sidebar: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
   moon: '<path d="M21 12.8A9 9 0 1111.2 3a7 7 0 009.8 9.8z"/>',
   logout: '<path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4M16 17l5-5-5-5M21 12H9"/>',
   server: '<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/>',
@@ -344,6 +345,17 @@ const isAdmin = () => ME.user.role === 'admin';
 const route = () => { const raw = location.hash.slice(1) || 'dashboard', [page, sub] = raw.split('/'); return { page, sub, rest: raw.slice(page.length) }; };
 const goTo = hash => { if (location.hash === '#' + hash) renderShell(); else location.hash = hash; };
 
+// Боковое меню: развёрнуто или свёрнуто до значков. Пока выбора нет, на экранах до 1180 px оно свёрнуто.
+const sideWide = matchMedia('(min-width: 1181px)');
+const sideMini = () => { const v = localStorage.getItem('gsp-side'); return v ? v === 'mini' : !sideWide.matches; };
+function drawSideState() {
+  const mini = sideMini(), b = document.querySelector('.side-toggle'), label = mini ? 'Развернуть меню' : 'Свернуть меню';
+  document.documentElement.classList.toggle('side-mini', mini);
+  if (b) { b.title = label; b.setAttribute('aria-label', label); b.setAttribute('aria-expanded', !mini); }
+}
+function toggleSide() { localStorage.setItem('gsp-side', sideMini() ? 'full' : 'mini'); drawSideState(); dispatchEvent(new Event('resize')); }
+sideWide.addEventListener('change', drawSideState);
+
 function renderShell() {
   document.body.classList.remove('logged-out');
   const { page: cur, sub, rest } = route();
@@ -356,19 +368,32 @@ function renderShell() {
   const link = (s, cls) => h('a', { href: '#' + s.tabs[0][0], class: cls + (s === section ? ' active' : ''), 'data-nav': s.id }, icon(s.icon), h('span', {}, s.label));
   cleanups.forEach(f => { try { f(); } catch (e) { /* */ } }); cleanups = [];
   document.querySelectorAll('.overlay.palette').forEach(e => e.remove());
+  const brand = () => h('a', { class: 'brand', href: '#dashboard', title: ME.version ? 'GoServerPanel v' + ME.version : '' }, h('span', { class: 'logo' }, icon('server', 17)), h('span', { class: 'brand-name' }, 'Go', h('b', {}, 'ServerPanel')));
+  const sections = visible.filter(s => s.id !== 'settings'), last = visible.filter(s => s.id === 'settings');
+  const btn = (name, label, title, run) => h('button', { title, 'aria-label': title, onclick: run }, icon(name), h('span', {}, label));
+  const old = document.querySelector('.mainnav nav'), scroll = old ? old.scrollTop : 0;
+  // широкий экран — меню сбоку, узкий — шапка сверху и разделы внизу; что показать, решает style.css
+  const side = h('aside', { class: 'mainnav', 'aria-label': 'Меню панели' },
+    h('div', { class: 'side-head' }, brand(), h('button', { class: 'iconbtn side-toggle', onclick: toggleSide }, icon('sidebar', 18))),
+    ME.dry_run ? h('div', { class: 'side-note' }, badge('dry-run', 'warn')) : null,
+    h('button', { class: 'side-search', title: 'Быстрый переход (Ctrl+K)', onclick: openPalette }, icon('search'), h('span', {}, 'Поиск'), h('kbd', {}, 'Ctrl K')),
+    h('nav', {}, sections.map(s => link(s, 'item'))),
+    h('div', { class: 'side-foot' }, last.map(s => link(s, 'item')), btn('moon', 'Тема', 'Сменить тему', toggleTheme), btn('logout', 'Выйти', 'Выйти (' + ME.user.username + ')', logout)));
   $app.replaceChildren(
-    h('header', { class: 'top' },
-      h('a', { class: 'brand', href: '#dashboard', title: ME.version ? 'GoServerPanel v' + ME.version : '' }, h('span', { class: 'logo' }, icon('server', 17)), h('span', { class: 'brand-name' }, 'Go', h('b', {}, 'ServerPanel'))),
-      h('nav', { class: 'topnav' }, visible.filter(s => s.id !== 'settings').map(s => link(s, 'item'))),
+    side,
+    h('header', { class: 'top' }, brand(),
       h('div', { class: 'tools' },
         ME.dry_run ? badge('dry-run', 'warn') : null,
-        h('button', { class: 'search', title: 'Быстрый переход (Ctrl+K)', onclick: openPalette }, icon('search', 15), h('span', {}, 'Поиск'), h('kbd', {}, 'Ctrl K')),
+        h('button', { class: 'search', title: 'Быстрый переход', 'aria-label': 'Быстрый переход', onclick: openPalette }, icon('search', 15)),
         h('a', { class: 'iconbtn' + (section.id === 'settings' ? ' active' : ''), href: '#settings', title: 'Настройки' }, icon('sliders', 17)),
         h('button', { class: 'iconbtn', title: 'Сменить тему', onclick: toggleTheme }, icon('moon', 17)),
         h('button', { class: 'iconbtn', title: 'Выйти (' + ME.user.username + ')', onclick: logout }, icon('logout', 17)))),
     section.tabs.length > 1 ? revealTab(h('div', { class: 'subnav' }, section.tabs.map(t => h('a', { href: '#' + t[0], class: t === tab ? 'active' : '' }, t[1]))), '.active') : '',
     main,
-    h('nav', { class: 'bottomnav' }, visible.filter(s => s.id !== 'settings').map(s => link(s, 'item'))));
+    h('nav', { class: 'bottomnav' }, sections.map(s => link(s, 'item'))));
+  drawSideState();
+  const nav = side.querySelector('nav'), on = nav.querySelector('.active'); nav.scrollTop = scroll;
+  if (on && (on.offsetTop < nav.scrollTop || on.offsetTop + on.offsetHeight > nav.scrollTop + nav.clientHeight)) nav.scrollTop = on.offsetTop - nav.clientHeight / 2;
   document.title = tab[1] + ' — GoServerPanel';
   Promise.resolve(tab[2](main, sub, rest)).catch(e => { main.replaceChildren(h('div', { class: 'err-box' }, e.message)); });
 }
