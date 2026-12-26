@@ -21,3 +21,37 @@ jobs:
         run: go test ./...
       - name: shellcheck
         run: shellcheck install.sh
+
+  # Редактор баз проверяется на настоящих серверах. Панель подключается только через сокет, поэтому каталог сокета общий.
+  databases:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { db: mysql, image: "mariadb:10.11" }
+          - { db: mysql, image: "mysql:8.4" }
+          - { db: postgres, image: "postgres:14" }
+          - { db: postgres, image: "postgres:17" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: start ${{ matrix.image }}
+        run: |
+          mkdir -m 777 /tmp/sock
+          if [ "${{ matrix.db }}" = mysql ]; then
+            docker run -d --name db -v /tmp/sock:/sock -e MYSQL_ALLOW_EMPTY_PASSWORD=1 ${{ matrix.image }} --socket=/sock/db.sock
+            echo DBX_MYSQL=/tmp/sock/db.sock >> "$GITHUB_ENV"
+            for _ in $(seq 60); do docker logs db 2>&1 | grep -q 'port: 3306' && [ -S /tmp/sock/db.sock ] && break; sleep 1; done
+          else
+            docker run -d --name db -v /tmp/sock:/var/run/postgresql -e POSTGRES_HOST_AUTH_METHOD=trust ${{ matrix.image }}
+            { echo DBX_PG=/tmp/sock; echo DBX_PG_OSUSER=nobody; } >> "$GITHUB_ENV"
+            for _ in $(seq 60); do docker exec db pg_isready -h 127.0.0.1 && break; sleep 1; done
+          fi
+          sleep 2; docker logs db 2>&1 | tail -5
+      - name: test
+        run: |
+          go test -c -o dbx.test ./internal/dbx
+          sudo --preserve-env=DBX_MYSQL,DBX_PG,DBX_PG_OSUSER ./dbx.test -test.v

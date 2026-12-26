@@ -300,8 +300,9 @@ async function fmDropped(dt) {
 // ---------- меню: у курсора на широком экране, лист снизу на телефоне ----------
 function fmMenu(title, items, at) {
   document.querySelectorAll('.fm-menu').forEach(e => e.remove());
+  const pics = items.some(i => i && i.icon);
   const box = h('div', { class: 'fm-pop', role: 'menu' }, title ? h('div', { class: 'fm-pop-title ellipsis' }, title) : null, items.filter(Boolean).map(i => i === '-' ? h('hr') :
-    h('button', { role: 'menuitem', class: (i.danger ? 'danger' : '') + (i.on ? ' on' : ''), disabled: i.disabled, onclick: () => { ov.remove(); guard(i.run)(); } }, i.icon ? icon(i.icon, 17) : null, h('span', {}, i.label), i.key ? h('kbd', {}, i.key) : null, i.on ? '✓' : null)));
+    h('button', { role: 'menuitem', class: (i.danger ? 'danger' : '') + (i.on ? ' on' : ''), disabled: i.disabled, onclick: () => { ov.remove(); guard(i.run)(); } }, i.icon ? icon(i.icon, 17) : pics ? h('i', { class: 'fm-noico' }) : null, h('span', {}, i.label), i.key ? h('kbd', {}, i.key) : null, i.on ? '✓' : null)));
   const ov = h('div', { class: 'overlay fm-menu' }, box);
   ov.addEventListener('pointerdown', e => { if (e.target === ov) { e.preventDefault(); ov.addEventListener('click', () => ov.remove(), { once: true }); } });
   ov.addEventListener('contextmenu', e => { e.preventDefault(); if (e.target === ov) ov.remove(); });

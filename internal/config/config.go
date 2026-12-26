@@ -28,7 +28,10 @@ type Config struct {
 	PHPEtcDir       string
 	PHPSocketDir    string
 	FilesRoots      []string
-	FilesMaxUpload  int64 // байт
+	FilesMaxUpload  int64  // байт
+	DBMySQLSocket   string // сокет MySQL или MariaDB
+	DBPostgresDir   string // каталог сокета PostgreSQL
+	DBPostgresUser  string // системный пользователь PostgreSQL
 	Shell           string
 	SessionHours    int
 	TerminalEnabled bool
@@ -51,6 +54,9 @@ func Default() Config {
 		PHPSocketDir:    "/run/php",
 		FilesRoots:      []string{"/var/www", "/etc/nginx"},
 		FilesMaxUpload:  4 << 30,
+		DBMySQLSocket:   "/run/mysqld/mysqld.sock",
+		DBPostgresDir:   "/run/postgresql",
+		DBPostgresUser:  "postgres",
 		Shell:           "/bin/bash",
 		SessionHours:    12,
 		TerminalEnabled: true,
@@ -150,6 +156,9 @@ func Load(path string) (Config, error) {
 	str("web_user", &c.WebUser)
 	str("php_etc_dir", &c.PHPEtcDir)
 	str("php_socket_dir", &c.PHPSocketDir)
+	str("db_mysql_socket", &c.DBMySQLSocket)
+	str("db_postgres_dir", &c.DBPostgresDir)
+	str("db_postgres_user", &c.DBPostgresUser)
 	str("shell", &c.Shell)
 	str("update_repo", &c.UpdateRepo)
 	boolean("update_check", &c.UpdateCheck)

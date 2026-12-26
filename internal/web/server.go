@@ -20,6 +20,7 @@ import (
 	"goserverpanel/internal/auth"
 	"goserverpanel/internal/config"
 	"goserverpanel/internal/databases"
+	"goserverpanel/internal/dbx"
 	"goserverpanel/internal/execx"
 	"goserverpanel/internal/files"
 	"goserverpanel/internal/jobs"
@@ -41,6 +42,7 @@ type App struct {
 	Nginx   *nginx.Manager
 	PHP     *php.Manager
 	DB      *databases.Manager
+	DBX     *dbx.Manager
 	PKI     *pki.PKI
 	Mon     *system.Monitor
 	procMon *system.ProcMonitor
@@ -76,6 +78,7 @@ func New(cfg *config.Config, st *store.Store, ui fs.FS) (*App, error) {
 		Nginx:     &nginx.Manager{Cfg: cfg, Run: run, HistoryDir: filepath.Join(cfg.DataDir, "nginx", "history")},
 		PHP:       &php.Manager{Cfg: cfg, Run: run, SbinDir: sbinDir(cfg)},
 		DB:        &databases.Manager{Run: run, BackupDir: cfg.DataDir + "/backups"},
+		DBX:       &dbx.Manager{MySQLSocket: cfg.DBMySQLSocket, MySQLConf: "/root/.my.cnf", PGSocketDir: cfg.DBPostgresDir, PGUser: "postgres", PGOSUser: cfg.DBPostgresUser},
 		PKI:       pki.New(cfg.DataDir),
 		Mon:       system.NewMonitor(run, []string{"/", cfg.WWWRoot}),
 		procMon:   &system.ProcMonitor{},
@@ -437,6 +440,15 @@ func (a *App) Handler() http.Handler {
 	r("POST /api/db/{engine}/users", lvlWrite, a.handleDBUserCreate)
 	r("DELETE /api/db/{engine}/users/{name}", lvlWrite, a.handleDBUserDrop)
 	r("POST /api/db/{engine}/grant", lvlWrite, a.handleDBGrant)
+
+	r("GET /api/dbx/{c}/databases", lvlAdmin, a.handleDBXDatabases)
+	r("GET /api/dbx/{c}/objects", lvlAdmin, a.handleDBXObjects)
+	r("GET /api/dbx/{c}/table", lvlAdmin, a.handleDBXTable)
+	r("GET /api/dbx/{c}/definition", lvlAdmin, a.handleDBXDefinition)
+	r("POST /api/dbx/{c}/rows", lvlAdmin, a.handleDBXRows)
+	r("POST /api/dbx/{c}/count", lvlAdmin, a.handleDBXCount)
+	r("POST /api/dbx/{c}/labels", lvlAdmin, a.handleDBXLabels)
+	r("GET /api/dbx/{c}/cell", lvlAdmin, a.handleDBXCell)
 
 	r("GET /api/cms", lvlAny, a.handleCMSCatalog)
 	r("POST /api/cms/install", lvlWrite, a.handleCMSInstall)

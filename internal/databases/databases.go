@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"goserverpanel/internal/execx"
 )
@@ -29,7 +30,9 @@ const (
 var (
 	identRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,31}$`)
 	passRe  = regexp.MustCompile(`^[A-Za-z0-9!@#%^*_+=.,:-]{8,64}$`)
-	fileRe  = regexp.MustCompile(`^[A-Za-z0-9_.-]+\.sql\.gz$`)
+	newRe   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,62}$`)
+	fileRe  = regexp.MustCompile(`^[\p{L}\p{N}_.-]+\.sql\.gz$`)
+	unsafe  = regexp.MustCompile(`[^\p{L}\p{N}_.-]+`)
 )
 
 // Допустимые сопоставления (collation → charset).
@@ -63,7 +66,28 @@ type Backup struct {
 	Time time.Time `json:"time"`
 }
 
-func ValidIdent(s string) bool    { return identRe.MatchString(s) && !systemDBs[strings.ToLower(s)] }
+func ValidIdent(s string) bool { return identRe.MatchString(s) && !systemDBs[strings.ToLower(s)] }
+
+// ValidName — имя уже существующей базы. Её могла создать не панель: допустимы дефис, пробел, кириллица, кавычки.
+func ValidName(s string) bool {
+	return s != "" && len(s) <= 256 && !IsSystem(s) && !strings.ContainsFunc(s, unicode.IsControl)
+}
+
+// IsSystem — служебная база: в ней права и пароли.
+func IsSystem(s string) bool { return systemDBs[strings.ToLower(s)] }
+
+func quote(engine, name string) string {
+	if engine == MySQL {
+		return "`" + strings.ReplaceAll(name, "`", "``") + "`"
+	}
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+// pgConn — имя базы для psql и pg_dump: имя со знаком «=» они приняли бы за строку подключения.
+func pgConn(name string) string {
+	return "dbname='" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(name) + "'"
+}
+
 func ValidPassword(s string) bool { return passRe.MatchString(s) }
 
 func GeneratePassword() string {
@@ -222,8 +246,8 @@ func (m *Manager) CreateDatabase(ctx context.Context, engine, name, collation, o
 	if err := checkEngine(engine); err != nil {
 		return err
 	}
-	if !ValidIdent(name) {
-		return fmt.Errorf("некорректное имя БД (латиница/цифры/_, до 32 символов)")
+	if !newRe.MatchString(name) || IsSystem(name) {
+		return fmt.Errorf("некорректное имя БД (латиница, цифры, _ и -, до 63 символов, первой идёт буква)")
 	}
 	if engine == MySQL {
 		if collation == "" {
@@ -249,29 +273,28 @@ func (m *Manager) DropDatabase(ctx context.Context, engine, name string) error {
 	if err := checkEngine(engine); err != nil {
 		return err
 	}
-	if !ValidIdent(name) {
+	if !ValidName(name) {
 		return fmt.Errorf("некорректное имя БД")
 	}
-	if engine == MySQL {
-		return m.exec(ctx, engine, fmt.Sprintf("DROP DATABASE `%s`", name))
-	}
-	return m.exec(ctx, engine, fmt.Sprintf(`DROP DATABASE "%s"`, name))
+	return m.exec(ctx, engine, "DROP DATABASE "+quote(engine, name))
 }
 
 func (m *Manager) Grant(ctx context.Context, engine, db, user string) error {
 	if err := checkEngine(engine); err != nil {
 		return err
 	}
-	if !ValidIdent(db) || !ValidIdent(user) {
+	if !ValidName(db) || !ValidIdent(user) {
 		return fmt.Errorf("некорректные имена")
 	}
 	if engine == MySQL {
-		if err := m.exec(ctx, engine, fmt.Sprintf("GRANT ALL PRIVILEGES ON `%s`.* TO '%s'@'localhost'", db, user)); err != nil {
+		// в GRANT знаки _ и % подстановочные: права на my_db получила бы и база myXdb
+		mask := strings.NewReplacer(`\`, `\\`, "_", `\_`, "%", `\%`).Replace(db)
+		if err := m.exec(ctx, engine, fmt.Sprintf("GRANT ALL PRIVILEGES ON %s.* TO '%s'@'localhost'", quote(engine, mask), user)); err != nil {
 			return err
 		}
 		return m.exec(ctx, engine, "FLUSH PRIVILEGES")
 	}
-	return m.exec(ctx, engine, fmt.Sprintf(`GRANT ALL PRIVILEGES ON DATABASE "%s" TO "%s"`, db, user))
+	return m.exec(ctx, engine, fmt.Sprintf(`GRANT ALL PRIVILEGES ON DATABASE %s TO "%s"`, quote(engine, db), user))
 }
 
 // Backup делает gzip-дамп в BackupDir и возвращает имя файла.
@@ -279,13 +302,13 @@ func (m *Manager) Backup(ctx context.Context, w io.Writer, engine, db string) (s
 	if err := checkEngine(engine); err != nil {
 		return "", err
 	}
-	if !ValidIdent(db) {
+	if !ValidName(db) {
 		return "", fmt.Errorf("некорректное имя БД")
 	}
 	if err := os.MkdirAll(m.BackupDir, 0o700); err != nil {
 		return "", err
 	}
-	name := fmt.Sprintf("%s_%s_%s.sql.gz", engine, db, time.Now().Format("20060102-150405"))
+	name := fmt.Sprintf("%s_%s_%s.sql.gz", engine, unsafe.ReplaceAllString(db, "_"), time.Now().Format("20060102-150405"))
 	path := filepath.Join(m.BackupDir, name)
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -296,9 +319,9 @@ func (m *Manager) Backup(ctx context.Context, w io.Writer, engine, db string) (s
 	var cmd string
 	var args []string
 	if engine == MySQL {
-		cmd, args = "mysqldump", []string{"--single-transaction", "--routines", "--events", db}
+		cmd, args = "mysqldump", []string{"--single-transaction", "--routines", "--events", "--", db}
 	} else {
-		cmd, args, o.User = "pg_dump", []string{"--clean", "--if-exists", db}, "postgres"
+		cmd, args, o.User = "pg_dump", []string{"--clean", "--if-exists", "-d", pgConn(db)}, "postgres"
 	}
 	o.Stdout = gz
 	o.Timeout = dumpTimeout
@@ -322,7 +345,7 @@ func (m *Manager) Restore(ctx context.Context, w io.Writer, engine, db, file str
 	if err := checkEngine(engine); err != nil {
 		return err
 	}
-	if !ValidIdent(db) {
+	if !ValidName(db) {
 		return fmt.Errorf("некорректное имя БД")
 	}
 	p, err := m.BackupPath(file)
@@ -341,10 +364,10 @@ func (m *Manager) Restore(ctx context.Context, w io.Writer, engine, db, file str
 	defer gz.Close()
 	o := execx.Opts{Stdin: gz, Stdout: w, Timeout: dumpTimeout}
 	if engine == MySQL {
-		_, err = m.Run.Do(ctx, o, "mysql", db)
+		_, err = m.Run.Do(ctx, o, "mysql", "--", db)
 	} else {
 		o.User = "postgres"
-		_, err = m.Run.Do(ctx, o, "psql", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", db)
+		_, err = m.Run.Do(ctx, o, "psql", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", pgConn(db))
 	}
 	return err
 }

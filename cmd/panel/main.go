@@ -20,6 +20,7 @@ import (
 
 	"goserverpanel/internal/auth"
 	"goserverpanel/internal/config"
+	"goserverpanel/internal/dbx"
 	"goserverpanel/internal/pki"
 	"goserverpanel/internal/store"
 	"goserverpanel/internal/update"
@@ -28,6 +29,14 @@ import (
 )
 
 func main() {
+	// Панель запускает саму себя, чтобы подключиться к PostgreSQL от имени его системного пользователя.
+	if len(os.Args) > 1 && os.Args[1] == dbx.DialCommand {
+		if err := dbx.DialHelper(os.Args[2:]); err != nil {
+			fmt.Print(err)
+			os.Exit(1)
+		}
+		return
+	}
 	// Явные права (0600/0700) на секреты заданы в коде; umask 022 нужен, чтобы каталоги сайтов
 	// и CMS не создавались закрытыми для nginx/php-fpm, даже если служба запущена с UMask=0077.
 	syscall.Umask(0o022)

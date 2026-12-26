@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"strings"
@@ -177,6 +178,10 @@ func (a *App) handleDBCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleDBDrop(w http.ResponseWriter, r *http.Request) {
+	if a.needElevate(w, r, "Удаление базы: подтвердите паролем") {
+		return
+	}
+	a.DBX.Release(r.PathValue("engine"), r.PathValue("name"))
 	if err := a.DB.DropDatabase(r.Context(), r.PathValue("engine"), r.PathValue("name")); err != nil {
 		fail(w, 400, err.Error())
 		return
@@ -226,7 +231,7 @@ func (a *App) handleDBGrant(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleDBBackup(w http.ResponseWriter, r *http.Request) {
 	eng, name := r.PathValue("engine"), r.PathValue("name")
-	if !databases.ValidIdent(name) {
+	if !databases.ValidName(name) {
 		fail(w, 400, "некорректное имя БД")
 		return
 	}
@@ -247,7 +252,7 @@ func (a *App) handleDBRestore(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in) {
 		return
 	}
-	if !databases.ValidIdent(name) {
+	if !databases.ValidName(name) {
 		fail(w, 400, "некорректное имя БД")
 		return
 	}
@@ -279,6 +284,6 @@ func (a *App) handleDBBackupDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+r.PathValue("file")+`"`)
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": r.PathValue("file")}))
 	io.Copy(w, f)
 }

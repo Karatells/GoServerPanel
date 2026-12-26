@@ -25,14 +25,14 @@ const fmtBytes = n => { if (!n) return '0 Б'; const u = ['Б', 'КБ', 'МБ', 
 const fmtDate = s => s ? new Date(s).toLocaleString('ru-RU') : '';
 const fmtUptime = s => { const d = Math.floor(s / 86400), hh = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60); return (d ? d + ' д ' : '') + hh + ' ч ' + m + ' мин'; };
 
-async function api(method, path, body) {
-  const opt = { method, headers: { 'X-Requested-With': 'gsp' }, credentials: 'same-origin' };
+async function api(method, path, body, signal) {
+  const opt = { method, signal, headers: { 'X-Requested-With': 'gsp' }, credentials: 'same-origin' };
   if (body !== undefined) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
   const r = await fetch('/api' + path, opt);
   let data = null;
   try { data = await r.json(); } catch (e) { /* не JSON */ }
   if (r.status === 401 && path !== '/login') { ME = null; renderLogin(); throw new Error('требуется вход'); }
-  if (r.status === 403 && data && data.need_elevate && await askElevate(data)) return api(method, path, body);
+  if (r.status === 403 && data && data.need_elevate && await askElevate(data)) return api(method, path, body, signal);
   if (!r.ok) { const err = new Error((data && data.error) || ('HTTP ' + r.status)); err.data = data; throw err; }
   return data;
 }
@@ -82,7 +82,12 @@ function modal(title, body, buttons, wide) {
   ov.addEventListener('mousedown', e => { if (e.target === ov && !sticky) close(); });
   ov.addEventListener('keydown', e => { if (e.key === 'Escape' && !sticky) { e.preventDefault(); close(); } });
   const unfit = fitViewport(ov), unback = sticky ? () => { } : onBack(close);
-  new MutationObserver((_, o) => { if (!ov.isConnected) { unfit(); unback(); o.disconnect(); } }).observe(document.body, { childList: true });
+  new MutationObserver((_, o) => {
+    if (ov.isConnected) return;
+    unfit(); unback(); o.disconnect();
+    const under = [...document.querySelectorAll('.overlay')].pop(); // окно под этим снова слушает клавиатуру
+    if (under && !under.contains(document.activeElement)) under.querySelector('.foot > :last-child')?.focus({ preventScroll: true });
+  }).observe(document.body, { childList: true });
   document.body.append(ov);
   const first = [...ov.querySelectorAll('input:not([type=checkbox]):not([type=file]), textarea, select')].find(e => e.offsetParent);
   if (first) first.focus(); else foot.lastElementChild.focus();
@@ -397,7 +402,7 @@ function renderShell() {
   document.title = tab[1] + ' — GoServerPanel';
   Promise.resolve(tab[2](main, sub, rest)).catch(e => { main.replaceChildren(h('div', { class: 'err-box' }, e.message)); });
 }
-window.addEventListener('hashchange', () => { if (ME) { document.querySelectorAll('.overlay:not(.pending)').forEach(e => e.remove()); if (route().page === 'files' && filesNav) filesNav(route().rest); else renderShell(); } });
+window.addEventListener('hashchange', () => { if (ME) { document.querySelectorAll('.overlay:not(.pending)').forEach(e => e.remove()); if (route().page === 'files' && filesNav) filesNav(route().rest); else if (route().page === 'db' && dbNav) dbNav(route().rest); else renderShell(); } });
 
 // Быстрый переход: страницы, сайты и частые действия
 async function openPalette() {
@@ -409,6 +414,7 @@ async function openPalette() {
   if (isAdmin()) { add('Веб-сервер: настройки nginx', 'раздел', () => goTo('webserver')); add('Веб-сервер: nginx.conf', 'раздел', () => goTo('webserver/conf')); add('Веб-сервер: файлы conf.d и snippets', 'раздел', () => goTo('webserver/files')); }
   for (const [k, l, adm] of SETTINGS) if (!adm || isAdmin()) add('Настройки: ' + l, 'раздел', () => goTo('settings/' + k));
   if (isAdmin()) api('GET', '/files').then(r => { for (const p of new Set([...r.favorites, ...r.roots])) add('Файлы: ' + p, r.favorites.includes(p) ? 'избранное' : 'каталог', () => goTo(fmHash(p))); draw(); }, () => { });
+  if (isAdmin()) dbPalette(add).then(() => draw());
   const input = h('input', { placeholder: 'Куда перейти? Раздел, сайт или действие…', 'aria-label': 'Быстрый переход' });
   const list = h('div', { class: 'palette-list' });
   let found = [], sel = 0;
@@ -1086,62 +1092,6 @@ async function pagePHP(main, sub) {
 }
 
 // ---------- Базы данных ----------
-async function pageDB(main, sub) {
-  const st = await api('GET', '/db');
-  const eng = sub === 'postgres' ? 'postgres' : 'mysql';
-  const body = h('div');
-  main.append(pageHead('Базы данных'), h('div', { class: 'seg versions' }, [['mysql', 'MySQL / MariaDB'], ['postgres', 'PostgreSQL']].map(([k, l]) =>
-    h('button', { class: eng === k ? 'on' : '', 'data-key': k, onclick: () => goTo('db/' + k) }, h('span', { class: 'dot' + (st[k]?.installed ? ' ok' : '') }), l))), body);
-  if (!st[eng]?.installed) {
-    const name = eng === 'mysql' ? 'MariaDB' : 'PostgreSQL';
-    body.append(empty('database', 'Сервер СУБД не установлен', 'Панель установит ' + name + ' через apt и включит автозапуск.',
-      isAdmin() ? h('button', { class: 'primary', onclick: guard(async () => { const r = await api('POST', `/db/${eng}/install`); jobModal(r.job, 'Установка ' + name, () => renderShell()); }) }, 'Установить ' + name) : null));
-    return;
-  }
-  const showCreds = (title, o) => modal(title, h('div', {}, h('p', { class: 'muted' }, 'Сохраните пароль — повторно он показан не будет.'), h('pre', { class: 'log' }, Object.entries(o).map(([k, v]) => k + ': ' + v).join('\n'))));
-  let tab = 'dbs', dbs = [], users = [], backups = [];
-  const tabs = h('div', { class: 'row sp' }), pane = h('div', { class: 'card' });
-  const draw = () => {
-    tabs.replaceChildren(segmented([['dbs', 'Базы', dbs.length], ['users', 'Пользователи', users.length], ['backups', 'Копии', backups.length]], tab, k => { tab = k; draw(); }),
-      !isAdmin() ? h('span') : tab === 'users' ? h('button', { class: 'primary', onclick: createUser }, '+ Пользователь') : tab === 'dbs' ? h('button', { class: 'primary', onclick: createDB }, '+ База') : h('span'));
-    if (tab === 'dbs') pane.replaceChildren(table(['База', ''], dbs.map(d => h('tr', {}, h('td', { class: 'mono' }, d), isAdmin() ? actionsCell(
-      h('button', { class: 'sm', onclick: guard(async () => { const r = await api('POST', `/db/${eng}/databases/${d}/backup`); jobModal(r.job, 'Бэкап ' + d, load); }) }, 'Бэкап'),
-      h('button', { class: 'sm', onclick: () => grant(d) }, 'Права'),
-      h('button', { class: 'sm danger', onclick: () => confirmBox('Удалить базу ' + d + '? Данные будут потеряны.', async () => { await api('DELETE', `/db/${eng}/databases/${d}`); load(); }) }, 'Удалить')) : h('td'))), 'Баз пока нет'));
-    else if (tab === 'users') pane.replaceChildren(table(['Пользователь', ''], users.map(u => h('tr', {}, h('td', { class: 'mono' }, u.name + (u.host ? '@' + u.host : '')), isAdmin() ? actionsCell(
-      h('button', { class: 'sm danger', onclick: () => confirmBox('Удалить пользователя ' + u.name + '?', async () => { await api('DELETE', `/db/${eng}/users/${u.name}`); load(); }) }, 'Удалить')) : h('td'))), 'Пользователей пока нет'));
-    else pane.replaceChildren(table(['Файл', 'Размер и дата', ''], backups.map(b => h('tr', {}, h('td', { class: 'mono' }, b.file), h('td', { class: 'muted' }, fmtBytes(b.size) + ' · ' + fmtDate(b.time)), actionsCell(
-      h('a', { class: 'btn sm', href: '/api/dbbackups/' + b.file }, 'Скачать'),
-      h('button', { class: 'sm', onclick: () => restore(b) }, 'Восстановить')))), 'Копий пока нет'));
-  };
-  const load = async () => {
-    [dbs, users, backups] = await Promise.all([api('GET', `/db/${eng}/databases`), api('GET', `/db/${eng}/users`), isAdmin() ? api('GET', '/dbbackups') : []]);
-    backups = backups.filter(b => b.file.startsWith(eng + '_'));
-    draw();
-  };
-  function createDB() {
-    const name = h('input', { placeholder: 'mydb', name: 'db' }), user = h('input', { placeholder: 'пусто — без пользователя', name: 'user' }), pass = h('input', { placeholder: 'пусто — сгенерировать', name: 'pass' });
-    const coll = h('select', {}, ['utf8mb4_unicode_ci', 'utf8mb4_general_ci', 'utf8mb4_0900_ai_ci', 'utf8mb4_bin', 'utf8_general_ci', 'latin1_swedish_ci'].map(c => h('option', { value: c }, c)));
-    modal('Новая база данных', h('div', {}, field('Имя', name), eng === 'mysql' ? field('Кодировка', coll) : null, field('Создать пользователя (владельца)', user), field('Пароль', pass)),
-      [{ label: 'Отмена' }, { label: 'Создать', primary: true, onclick: async () => { const r = await api('POST', `/db/${eng}/databases`, { name: name.value, collation: coll.value, user: user.value, password: pass.value }); load(); if (r.user) showCreds('Данные доступа', { 'БД': r.name, 'Пользователь': r.user, 'Пароль': r.password }); } }]);
-  }
-  function createUser() {
-    const name = h('input', { name: 'user' }), pass = h('input', { placeholder: 'пусто — сгенерировать' });
-    modal('Новый пользователь', h('div', {}, field('Имя', name), field('Пароль', pass)),
-      [{ label: 'Отмена' }, { label: 'Создать', primary: true, onclick: async () => { const r = await api('POST', `/db/${eng}/users`, { name: name.value, password: pass.value }); load(); showCreds('Данные доступа', { 'Пользователь': r.name, 'Пароль': r.password }); } }]);
-  }
-  function grant(d) {
-    const sel = h('select', {}, users.map(u => h('option', { value: u.name }, u.name)));
-    modal('Права на ' + d, field('Выдать ALL PRIVILEGES пользователю', sel), [{ label: 'Отмена' }, { label: 'Выдать', primary: true, onclick: async () => { await api('POST', `/db/${eng}/grant`, { db: d, user: sel.value }); toast('Права выданы'); } }]);
-  }
-  function restore(b) {
-    const sel = h('select', {}, dbs.map(d => h('option', { value: d }, d)));
-    modal('Восстановление ' + b.file, h('div', {}, h('p', { class: 'muted' }, 'Дамп будет загружен в выбранную существующую базу.'), field('База', sel)),
-      [{ label: 'Отмена' }, { label: 'Восстановить', primary: true, onclick: async () => { const r = await api('POST', `/db/${eng}/databases/${sel.value}/restore`, { file: b.file }); jobModal(r.job, 'Восстановление'); } }]);
-  }
-  body.append(tabs, pane);
-  await load();
-}
 
 // ---------- PKI ----------
 async function pagePKI(main) {
