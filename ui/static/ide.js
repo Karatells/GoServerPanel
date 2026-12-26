@@ -94,10 +94,12 @@ function fmTree({ roots, files, onOpen }) {
         if (!n || p === path) break;
         if (!n.open) await toggle(n, true).catch(() => { });
       }
+      if (!files) { const own = nodes.get(path); if (own && !own.open) await toggle(own, true).catch(() => { }); }
       mark();
-      const n = nodes.get(path); if (n) n.row.scrollIntoView({ block: 'nearest' });
+      const n = nodes.get(path), box = n && el.closest('.fm-nav, .ide-side'); // не scrollIntoView: он сдвинул бы и страницу
+      if (box) { const a = n.row.getBoundingClientRect(), b = box.getBoundingClientRect(); if (a.top < b.top || a.bottom > b.bottom) box.scrollTop += a.top - b.top - b.height / 3; }
     },
-    async refresh(path) { const n = nodes.get(path); if (n && n.open) await n.fill().catch(() => { }); },
+    async refresh(path) { const n = nodes.get(path), box = el.closest('.fm-nav, .ide-side'), y = box && box.scrollTop; if (n && n.open) await n.fill().catch(() => { }); if (box) box.scrollTop = y; },
   };
 }
 
@@ -105,11 +107,11 @@ function fmTree({ roots, files, onOpen }) {
 let ide = null;
 
 // fmEdit открывает файл. Возвращает false, если это не текст.
-async function fmEdit(path, conf) {
-  if (ide && ide.has(path)) return ide.show(path);
+async function fmEdit(path, conf, line) {
+  if (ide && ide.has(path)) return ide.show(path, line);
   const r = await api('GET', '/files/read?path=' + encodeURIComponent(path));
   if (!ide) ide = createIDE(conf);
-  ide.add(path, r);
+  ide.add(path, r, line);
 }
 
 function createIDE(conf) {
@@ -151,7 +153,7 @@ function createIDE(conf) {
   }
   const say = (text_, bad, line) => msg.replaceChildren(text_ ? h('div', { class: 'ide-say' + (bad ? ' bad' : '') }, h('span', { class: 'wrap' }, text_), h('span', { class: 'row' }, line ? h('button', { class: 'sm', onclick: () => jump(line) }, 'К строке ' + line) : null, h('button', { class: 'iconbtn', 'aria-label': 'Скрыть', onclick: () => say('') }, '✕'))) : '');
   function jump(line) {
-    if (engine === 'code' && ed) { ed.revealLineInCenter(line); ed.setPosition({ lineNumber: line, column: 1 }); ed.focus(); } else if (light) light.markError(line);
+    if (engine === 'code' && ed) { ed.revealLineInCenter(line); ed.setPosition({ lineNumber: line, column: 1 }); ed.focus(); } else if (light) light.goLine(line);
   }
 
   // ---------- движки ----------
@@ -187,6 +189,7 @@ function createIDE(conf) {
       if (ideDevice() === 'desktop') light.ta.focus();
     }
     drawFoot();
+    if (d.line) { jump(d.line); d.line = 0; }
   }
   // перед сменой вкладки или движка текст забирается в документ
   function stash() {
@@ -197,16 +200,16 @@ function createIDE(conf) {
   function drop() { stash(); if (ed) { ed.dispose(); ed = null; } for (const d of docs) { if (d.model) { d.text = d.model.getValue(); d.model.dispose(); d.model = null; } d.get = null; } light = null; }
   function setEngine(e) { drop(); engine = e; localStorage.setItem('gsp-editor', e); mount(); }
 
-  function show(path) { const d = docs.find(x => x.path === path); if (!d || d === cur) return; stash(); cur = d; say(''); drawTabs(); mount(); tree.reveal(path); }
+  function show(path, line) { const d = docs.find(x => x.path === path); if (d && line) { if (d === cur) return jump(line); d.line = line; } if (!d || d === cur) return; stash(); cur = d; say(''); drawTabs(); mount(); tree.reveal(path); }
   function fill(d, r) {
     d.crlf = (r.content.match(/\r\n/g) || []).length; const lf = (r.content.match(/\n/g) || []).length - d.crlf;
     d.eol = d.crlf > lf ? '\r\n' : '\n'; d.mixed = d.crlf > 0 && lf > 0;
     d.text = d.saved = r.content.replace(/\r\n?/g, '\n'); d.enc = r.encoding; d.etag = r.etag; d.dirty = false;
   }
-  function add(path, r) {
+  function add(path, r, line) {
     const name = fmBase(path), inNginx = conf.nginx_dir && path.startsWith(conf.nginx_dir + '/');
     const rel = inNginx ? path.slice(conf.nginx_dir.length + 1) : '';
-    const d = { path, name, inNginx, nginx: rel === 'nginx.conf' || /^(conf\.d\/[\w.-]+\.conf|snippets\/[\w.-]+)$/.test(rel) ? rel : '' };
+    const d = { path, name, inNginx, line, nginx: rel === 'nginx.conf' || /^(conf\.d\/[\w.-]+\.conf|snippets\/[\w.-]+)$/.test(rel) ? rel : '' };
     d.lang = inNginx && !/\.(html|php|pem|crt|key)$/.test(name) ? 'nginx' : IDE_LANG[fmExt(name)] || (/^\.(env|htaccess|gitignore|user\.ini)/.test(name) ? 'ini' : /^dockerfile$/i.test(name) ? 'dockerfile' : 'plaintext');
     fill(d, r); stash(); docs.push(d); cur = d; drawTabs();
     const draft = localStorage.getItem(key(d));

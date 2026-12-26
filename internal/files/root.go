@@ -8,7 +8,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 )
 
@@ -18,26 +20,69 @@ const (
 )
 
 type Manager struct {
-	Roots     []string
 	TrashDir  string // пусто — корзины нет
 	UploadDir string // описания незаконченных загрузок
 	MaxUpload int64
 
-	slots chan struct{} // одновременно выполняемые операции
+	roots atomic.Pointer[[]string] // меняется из настроек во время работы
+	slots chan struct{}            // одновременно выполняемые операции
 	up    uploads
 }
 
 func New(roots []string) *Manager {
 	m := &Manager{MaxUpload: 4 << 30, slots: make(chan struct{}, 2)}
+	m.SetRoots(roots)
+	return m
+}
+
+// Roots — разрешённые каталоги.
+func (m *Manager) Roots() []string { return *m.roots.Load() }
+
+// SetRoots заменяет список разрешённых каталогов.
+func (m *Manager) SetRoots(roots []string) {
+	out := []string{}
 	for _, r := range roots {
 		if a, err := filepath.Abs(r); err == nil {
 			if ev, err := filepath.EvalSymlinks(a); err == nil {
 				a = ev
 			}
-			m.Roots = append(m.Roots, a)
+			if !slices.Contains(out, a) {
+				out = append(out, a)
+			}
 		}
 	}
-	return m
+	m.roots.Store(&out)
+}
+
+// CheckRoot проверяет каталог, который хотят добавить к разрешённым, и возвращает его настоящий путь.
+// forbidden — собственные каталоги панели: доступ к ним равен доступу ко всей панели.
+func CheckRoot(p string, forbidden []string) (string, error) {
+	p, err := cleanAbs(p)
+	if err != nil {
+		return "", err
+	}
+	if p, err = filepath.EvalSymlinks(p); err != nil {
+		return "", errors.New("каталог не найден")
+	}
+	if st, err := os.Stat(p); err != nil || !st.IsDir() {
+		return "", errors.New("это не каталог")
+	}
+	bad := errors.New("этот каталог нельзя открыть в файловом менеджере: в нём файлы системы или самой панели")
+	if p == "/etc" {
+		return "", bad
+	}
+	for _, f := range append([]string{"/proc", "/sys", "/dev", "/run", "/boot", "/root/.ssh"}, forbidden...) {
+		if f == "" {
+			continue
+		}
+		if ev, err := filepath.EvalSymlinks(f); err == nil {
+			f = ev
+		}
+		if within(f, p) || within(p, f) {
+			return "", bad
+		}
+	}
+	return p, nil
 }
 
 func within(root, p string) bool {
@@ -99,7 +144,7 @@ func (m *Manager) Resolve(p string) (string, error) {
 	if p, err = cleanAbs(p); err != nil {
 		return "", err
 	}
-	for _, r := range m.Roots {
+	for _, r := range m.Roots() {
 		if within(r, p) {
 			return p, nil
 		}
@@ -108,7 +153,7 @@ func (m *Manager) Resolve(p string) (string, error) {
 }
 
 func (m *Manager) isRoot(p string) bool {
-	for _, r := range m.Roots {
+	for _, r := range m.Roots() {
 		if p == r {
 			return true
 		}
@@ -158,7 +203,7 @@ func (l loc) exists() bool { _, err := l.lstat(); return err == nil }
 
 func (m *Manager) locate(abs string) (loc, error) {
 	best := ""
-	for _, r := range m.Roots {
+	for _, r := range m.Roots() {
 		if within(r, abs) && len(r) > len(best) {
 			best = r
 		}

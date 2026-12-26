@@ -67,7 +67,7 @@ func TestSymlinks(t *testing.T) {
 		}
 	}
 	m := New([]string{root})
-	root = m.Roots[0]
+	root = m.Roots()[0]
 
 	dangling := filepath.Join(root, "dangling")
 	if err := os.Symlink(filepath.Join(out, "new.txt"), dangling); err != nil {

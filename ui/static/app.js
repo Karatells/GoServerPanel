@@ -58,6 +58,12 @@ function toast(msg, isErr) {
 }
 const guard = fn => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message, true); } };
 
+// «Назад» на телефоне закрывает верхнее окно, а не уводит со страницы (Android, CloseWatcher)
+function onBack(close) {
+  if (typeof CloseWatcher === 'undefined' || !matchMedia('(pointer: coarse)').matches) return () => { };
+  const w = new CloseWatcher(); w.onclose = close;
+  return () => w.destroy();
+}
 function modal(title, body, buttons, wide) {
   const err = h('div', { class: 'err-box', style: 'display:none' });
   const sticky = !!(buttons && buttons.some(x => x.sticky));
@@ -74,9 +80,9 @@ function modal(title, body, buttons, wide) {
   const ov = h('div', { class: 'overlay' }, h('div', { class: 'modal' + (wide ? ' wide' : ''), role: 'dialog' }, h('h2', {}, title), err, body, foot));
   const close = () => ov.remove();
   ov.addEventListener('mousedown', e => { if (e.target === ov && !sticky) close(); });
-  ov.addEventListener('keydown', e => { if (e.key === 'Escape' && !sticky) close(); });
-  const unfit = fitViewport(ov);
-  new MutationObserver((_, o) => { if (!ov.isConnected) { unfit(); o.disconnect(); } }).observe(document.body, { childList: true });
+  ov.addEventListener('keydown', e => { if (e.key === 'Escape' && !sticky) { e.preventDefault(); close(); } });
+  const unfit = fitViewport(ov), unback = sticky ? () => { } : onBack(close);
+  new MutationObserver((_, o) => { if (!ov.isConnected) { unfit(); unback(); o.disconnect(); } }).observe(document.body, { childList: true });
   document.body.append(ov);
   const first = [...ov.querySelectorAll('input:not([type=checkbox]):not([type=file]), textarea, select')].find(e => e.offsetParent);
   if (first) first.focus(); else foot.lastElementChild.focus();
@@ -377,6 +383,7 @@ async function openPalette() {
   for (const s of NAV) if (!s.admin || isAdmin()) for (const t of s.tabs) if (!t[3] || isAdmin()) add(t[1], 'раздел', () => goTo(t[0]));
   if (isAdmin()) { add('Веб-сервер: настройки nginx', 'раздел', () => goTo('webserver')); add('Веб-сервер: nginx.conf', 'раздел', () => goTo('webserver/conf')); add('Веб-сервер: файлы conf.d и snippets', 'раздел', () => goTo('webserver/files')); }
   for (const [k, l, adm] of SETTINGS) if (!adm || isAdmin()) add('Настройки: ' + l, 'раздел', () => goTo('settings/' + k));
+  if (isAdmin()) api('GET', '/files').then(r => { for (const p of new Set([...r.favorites, ...r.roots])) add('Файлы: ' + p, r.favorites.includes(p) ? 'избранное' : 'каталог', () => goTo(fmHash(p))); draw(); }, () => { });
   const input = h('input', { placeholder: 'Куда перейти? Раздел, сайт или действие…', 'aria-label': 'Быстрый переход' });
   const list = h('div', { class: 'palette-list' });
   let found = [], sel = 0;

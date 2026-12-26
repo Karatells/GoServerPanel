@@ -17,6 +17,7 @@ type Config struct {
 	TLSKey          string
 	AllowCIDRs      []string
 	DryRun          bool
+	Dir             string // каталог самого config.yaml
 	NginxConfDir    string // каталог с nginx.conf, conf.d и snippets
 	NginxAvailable  string
 	NginxEnabled    string
@@ -61,6 +62,9 @@ func Default() Config {
 // Load читает файл; отсутствующий файл — не ошибка (используются значения по умолчанию).
 func Load(path string) (Config, error) {
 	c := Default()
+	if abs, err := filepath.Abs(path); err == nil {
+		c.Dir = filepath.Dir(abs)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {

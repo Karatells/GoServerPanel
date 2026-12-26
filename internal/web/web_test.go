@@ -692,3 +692,87 @@ func TestLogoutSurvivesRestart(t *testing.T) {
 		t.Errorf("revoked token accepted after restart: %d", code)
 	}
 }
+
+func TestFilesRootsFavoritesSearch(t *testing.T) {
+	e := newEnv(t)
+	c := e.login("admin")
+	www, extra := e.cfg.WWWRoot, t.TempDir()
+	if err := os.WriteFile(filepath.Join(extra, "a.txt"), []byte("раз\nигла\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	roots := func(list ...string) (int, map[string]any) {
+		code, out, _ := e.call("PUT", "/api/files/roots", map[string]any{"roots": list}, c, nil)
+		return code, out
+	}
+	for _, p := range []string{"/", "/etc", "/proc/1", e.cfg.DataDir, filepath.Dir(e.cfg.DataDir), "относительный", "/нет-такого"} {
+		if code, out := roots(p); code != 400 {
+			t.Errorf("разрешён %q: %d %v", p, code, out)
+		}
+	}
+	if code, out := roots(extra); code != 403 || out["need_elevate"] != true {
+		t.Fatalf("каталог добавлен без пароля: %d %v", code, out)
+	}
+	if code, out, _ := e.call("POST", "/api/elevate", map[string]string{"password": "Sup3rSecretPass"}, c, nil); code != 200 {
+		t.Fatal(code, out)
+	}
+	list := "/api/files?path=" + url.QueryEscape(extra)
+	if code, _, _ := e.call("GET", list, nil, c, nil); code == 200 {
+		t.Error("каталог доступен до добавления")
+	}
+	if code, out := roots(extra); code != 200 {
+		t.Fatal(code, out)
+	}
+	if code, out, _ := e.call("GET", list, nil, c, nil); code != 200 || len(out["roots"].([]any)) != 2 {
+		t.Errorf("добавленный каталог: %d %v", code, out)
+	}
+
+	// настройка корзины не стирает каталоги
+	e.call("PUT", "/api/files/settings", map[string]any{"trash": true, "trash_days": 5}, c, nil)
+	if _, out, _ := e.call("GET", "/api/files", nil, c, nil); len(out["extra_roots"].([]any)) != 1 {
+		t.Errorf("каталоги пропали: %v", out)
+	}
+
+	fav := func(p string, on bool) (int, map[string]any) {
+		code, out, _ := e.call("PUT", "/api/files/favorites", map[string]any{"path": p, "on": on}, c, nil)
+		return code, out
+	}
+	if code, _ := fav("/etc", true); code != 400 {
+		t.Errorf("избранное вне разрешённых: %d", code)
+	}
+	fav(www, true)
+	if code, out := fav(www, true); code != 200 || len(out["favorites"].([]any)) != 1 {
+		t.Errorf("повтор в избранном: %d %v", code, out)
+	}
+	if _, out := fav(www, false); len(out["favorites"].([]any)) != 0 {
+		t.Errorf("не убрано: %v", out)
+	}
+
+	search := func(cookie *http.Cookie, q string) (int, []string) {
+		req, _ := http.NewRequest("GET", e.srv.URL+"/api/files/search?path="+url.QueryEscape(extra)+"&"+q, nil)
+		req.AddCookie(cookie)
+		resp, err := e.cl.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, strings.Split(strings.TrimSpace(string(b)), "\n")
+	}
+	code, lines := search(c, "text="+url.QueryEscape("ИГЛА"))
+	if code != 200 || len(lines) != 2 || !strings.Contains(lines[0], `"line":2`) || !strings.Contains(lines[1], `"end":true`) {
+		t.Errorf("поиск: %d %q", code, lines)
+	}
+	if code, _ = search(c, "name="); code != 400 {
+		t.Errorf("пустой запрос: %d", code)
+	}
+	if code, _ = search(e.login("viewer"), "name=a"); code != 403 {
+		t.Errorf("поиск доступен viewer: %d", code)
+	}
+
+	if code, _ := roots(); code != 200 {
+		t.Fatal(code)
+	}
+	if code, _, _ := e.call("GET", list, nil, c, nil); code == 200 {
+		t.Error("каталог доступен после удаления из списка")
+	}
+}

@@ -123,7 +123,7 @@ func (m *Manager) trashes(fn func(loc) error) error {
 			}
 		}
 	}
-	for _, r := range m.Roots {
+	for _, r := range m.Roots() {
 		root, err := os.OpenRoot(r)
 		if err != nil {
 			continue

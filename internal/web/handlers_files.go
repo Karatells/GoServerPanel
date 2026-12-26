@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -9,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -90,7 +92,7 @@ func names(paths []string) string {
 func (a *App) handleFilesList(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Query().Get("path")
 	prefs := a.filesPrefs()
-	out := map[string]any{"path": "", "roots": a.Files.Roots, "entries": []files.Entry{}, "trash": !prefs.TrashOff, "trash_days": prefs.Days(), "web_user": a.Cfg.WebUser, "nginx_dir": a.Nginx.ConfDir()}
+	out := map[string]any{"path": "", "roots": a.Files.Roots(), "extra_roots": append([]string{}, prefs.Roots...), "favorites": append([]string{}, prefs.Favorites...), "entries": []files.Entry{}, "trash": !prefs.TrashOff, "trash_days": prefs.Days(), "web_user": a.Cfg.WebUser, "nginx_dir": a.Nginx.ConfDir()}
 	if p != "" {
 		ents, truncated, err := a.Files.List(p)
 		if err != nil {
@@ -555,7 +557,7 @@ func (a *App) handleFilesSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := a.Store.Update(func(d *store.Data) error {
-		d.Files = store.FilesPrefs{TrashOff: !in.Trash, TrashDays: in.Days}
+		d.Files.TrashOff, d.Files.TrashDays = !in.Trash, in.Days
 		return nil
 	}); err != nil {
 		fail(w, 500, err.Error())
@@ -563,6 +565,134 @@ func (a *App) handleFilesSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	a.audit(r, "file.settings", fmt.Sprintf("корзина: %v, дней: %d", in.Trash, in.Days))
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// loadRoots применяет каталоги, добавленные в панели. Пропавшие с диска остаются в списке, но недоступны.
+func (a *App) loadRoots() {
+	a.Files.SetRoots(append(append([]string{}, a.Cfg.FilesRoots...), a.filesPrefs().Roots...))
+}
+
+func (a *App) handleFilesRoots(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Roots []string }
+	if !decode(w, r, &in) {
+		return
+	}
+	if len(in.Roots) > 50 {
+		fail(w, 400, "слишком много каталогов")
+		return
+	}
+	old := a.filesPrefs().Roots
+	forbidden := []string{a.Cfg.DataDir, a.Cfg.Dir}
+	out := []string{}
+	for _, p := range in.Roots {
+		if !slices.Contains(old, p) { // прежние не проверяются: каталог мог временно пропасть
+			real, err := files.CheckRoot(p, forbidden)
+			if err != nil {
+				fail(w, 400, p+": "+err.Error())
+				return
+			}
+			p = real
+		}
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	if a.needElevate(w, r, "изменение списка разрешённых каталогов требует подтверждения паролем") {
+		return
+	}
+	if err := a.Store.Update(func(d *store.Data) error { d.Files.Roots = out; return nil }); err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	a.loadRoots()
+	a.audit(r, "file.roots", strings.Join(out, ", "))
+	writeJSON(w, 200, map[string]any{"roots": a.Files.Roots()})
+}
+
+func (a *App) handleFilesFavorites(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Path string
+		On   bool
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	if in.On {
+		if err := a.Files.CheckPaths([]string{in.Path}); err != nil && !slices.Contains(a.Files.Roots(), in.Path) {
+			fail(w, 400, fileErr(err))
+			return
+		}
+	}
+	var list []string
+	err := a.Store.Update(func(d *store.Data) error {
+		list = slices.DeleteFunc(slices.Clone(d.Files.Favorites), func(x string) bool { return x == in.Path })
+		if in.On {
+			if len(list) >= 50 {
+				return errors.New("в избранном уже 50 каталогов")
+			}
+			list = append(list, in.Path)
+		}
+		d.Files.Favorites = list
+		return nil
+	})
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"favorites": append([]string{}, list...)})
+}
+
+// handleFilesSearch отдаёт находки построчно (NDJSON) по мере появления, последней строкой — итог.
+func (a *App) handleFilesSearch(w http.ResponseWriter, r *http.Request) {
+	v := r.URL.Query()
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	enc := json.NewEncoder(w)
+	fl := http.NewResponseController(w)
+	started := false
+	last := time.Now()
+	start := func() {
+		if !started {
+			started = true
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.Header().Set("X-Accel-Buffering", "no")
+		}
+	}
+	partial, err := a.Files.Search(ctx, v.Get("path"), files.Query{Name: v.Get("name"), Text: v.Get("text"), Regexp: v.Get("regexp") == "1", Case: v.Get("case") == "1"}, func(f files.Found) error {
+		start()
+		if err := enc.Encode(f); err != nil {
+			return err
+		}
+		if time.Since(last) > 100*time.Millisecond {
+			last = time.Now()
+			_ = fl.Flush()
+		}
+		return nil
+	})
+	late := errors.Is(err, context.DeadlineExceeded)
+	if err != nil && !late && !started {
+		fail(w, 400, fileErr(err))
+		return
+	}
+	start()
+	end := map[string]any{"end": true, "partial": partial, "timeout": late}
+	if err != nil && !late {
+		end["error"] = fileErr(err)
+	}
+	_ = enc.Encode(end)
+}
+
+func (a *App) handleFilesThumb(w http.ResponseWriter, r *http.Request) {
+	b, ctype, err := a.Files.Thumb(r.Context(), r.URL.Query().Get("path"))
+	if err != nil {
+		fail(w, 404, fileErr(err))
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", ctype)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Cache-Control", "private, max-age=604800") // в адресе есть время изменения файла
+	_, _ = w.Write(b)
 }
 
 // MaintainFiles раз в час убирает просроченное из корзины и брошенные загрузки.

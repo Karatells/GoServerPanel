@@ -467,6 +467,9 @@ type StaticRule struct {
 type FilesPrefs struct {
 	TrashOff  bool `json:"trash_off"`
 	TrashDays int  `json:"trash_days"`
+	// Roots — каталоги, разрешённые в дополнение к files_roots из config.yaml.
+	Roots     []string `json:"roots,omitempty"`
+	Favorites []string `json:"favorites,omitempty"`
 }
 
 // Days — срок хранения в корзине.

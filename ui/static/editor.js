@@ -276,6 +276,7 @@ function codeEditor(text, { tall, draftKey, onInclude, lang = 'nginx' } = {}) {
     }
   }
   paint();
+  const goLine = line => goTo(ta.value.split('\n').slice(0, line - 1).join('\n').length + (line > 1 ? 1 : 0));
   return {
     el: h('div', {}, restored, searchBar, wrap, keys, hint), ta,
     get: () => ta.value,
@@ -283,6 +284,7 @@ function codeEditor(text, { tall, draftKey, onInclude, lang = 'nginx' } = {}) {
     onChange: fn => { onChange = fn; },
     dirty: () => ta.value !== orig,
     markSaved: () => { orig = ta.value; store(); },
-    markError: line => { errLine = line; paint(); if (line) goTo(ta.value.split('\n').slice(0, line - 1).join('\n').length + (line > 1 ? 1 : 0)); },
+    markError: line => { errLine = line; paint(); if (line) goLine(line); },
+    goLine,
   };
 }

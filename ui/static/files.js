@@ -23,6 +23,12 @@ const FM_ICONS = {
   more: '<path d="M12 5h.01M12 12h.01M12 19h.01" stroke-width="3"/>',
   up: '<path d="M12 20V5M5 12l7-7 7 7"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  tree: '<path d="M4 4v14h6M4 9h6"/><rect x="11" y="6" width="9" height="6" rx="1.5"/><rect x="11" y="15" width="9" height="6" rx="1.5"/>',
+  split: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>',
+  tiles: '<rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/>',
+  rows: '<path d="M4 6h16M4 12h16M4 18h16"/>',
+  star: '<path d="M12 4l2.5 5.2 5.5.8-4 4 1 5.6-5-2.7-5 2.7 1-5.6-4-4 5.5-.8z"/>',
+  lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 018 0v3"/>',
   upload: '<path d="M12 16V4M7 9l5-5 5 5M4 16v4h16v-4"/>',
 };
 const FM_KIND = Object.fromEntries([
@@ -37,7 +43,7 @@ const fmClip = {
   set(v) { if (v) sessionStorage.setItem('gsp-clip', JSON.stringify(v)); else sessionStorage.removeItem('gsp-clip'); },
 };
 const fmPrefs = {
-  get() { let v = {}; try { v = JSON.parse(localStorage.getItem('gsp-files')) || {}; } catch (e) { /* повреждённые настройки */ } return { sort: 'name', desc: false, hidden: true, ...v }; },
+  get() { let v = {}; try { v = JSON.parse(localStorage.getItem('gsp-files')) || {}; } catch (e) { /* повреждённые настройки */ } return { sort: 'name', desc: false, hidden: true, tree: true, ...v }; },
   set(v) { localStorage.setItem('gsp-files', JSON.stringify({ ...this.get(), ...v })); },
 };
 
@@ -300,10 +306,12 @@ function fmMenu(title, items, at) {
   ov.addEventListener('pointerdown', e => { if (e.target === ov) { e.preventDefault(); ov.addEventListener('click', () => ov.remove(), { once: true }); } });
   ov.addEventListener('contextmenu', e => { e.preventDefault(); if (e.target === ov) ov.remove(); });
   ov.addEventListener('keydown', e => {
-    if (e.key === 'Escape') { e.stopPropagation(); return ov.remove(); }
+    if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); return ov.remove(); } // иначе тот же Esc закроет и выделение
     const b = [...box.querySelectorAll('button:not(:disabled)')], i = b.indexOf(document.activeElement);
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); b[(i + (e.key === 'ArrowDown' ? 1 : b.length - 1)) % b.length].focus(); }
   });
+  const gone = ov.remove.bind(ov), unback = onBack(() => ov.remove());
+  ov.remove = () => { unback(); gone(); };
   document.body.append(ov);
   if (!fmCompact()) {
     const r = box.getBoundingClientRect();
@@ -328,33 +336,28 @@ function fmModeField(label, value) {
   return { el: h('div', { class: 'fm-perm' }, h('div', { class: 'row sp' }, h('b', {}, label), text), grid), get: () => text.value.trim(), set: v => { text.value = v; sync(); } };
 }
 
-// ---------- страница ----------
-async function pageFiles(main, _sub, rest) {
-  Object.assign(ICONS, FM_ICONS);
-  let path = '', roots = [], entries = [], view = [], conf = { trash: true, trash_days: 30, web_user: 'www-data' };
-  let sel = new Set(), anchor = -1, cursor = -1, seq = 0, touch = false, first = 0, last = 0;
+// ---------- панель со списком: одна или две на странице (panes.js) ----------
+const fmHasThumb = e => /\.(jpe?g|png|gif)$/i.test(e.name) && !e.is_dir && !e.broken && !e.special && e.size <= 10 << 20;
+
+function fmPane(sh, second) {
+  const { main } = sh;
+  let path = '', entries = [], view = [];
+  let sel = new Set(), anchor = -1, cursor = -1, seq = 0, touch = false, first = 0, last = 0, cols = 1, want = '', unback = null;
   const fine = matchMedia('(pointer: fine)').matches;
   const big = matchMedia('(max-width: 820px), (pointer: coarse)');
-  const rowH = () => big.matches ? 58 : 42;
+  const grid = () => !!path && !!fmPrefs.get().grid;
+  const rowH = () => grid() ? (big.matches ? 138 : 146) : big.matches ? 58 : 42;
 
   const crumbs = h('nav', { class: 'fm-crumbs', 'aria-label': 'Путь' });
   const filter = h('input', { type: 'search', class: 'filter', placeholder: 'Фильтр…', 'aria-label': 'Фильтр по имени' });
+  const findBtn = h('button', { class: 'iconbtn', title: 'Поиск в каталоге и внутри файлов', 'aria-label': 'Поиск', onclick: () => fmSearch(sh, pane) }, icon('search', 18));
+  const gridBtn = h('button', { class: 'iconbtn', onclick: () => { fmPrefs.set({ grid: !fmPrefs.get().grid }); sh.each(p => p.apply()); } });
+  const tools = h('div', { class: 'fm-find' }, filter, findBtn, gridBtn);
   const head = h('div', { class: 'fm-row fm-head' });
   const list = h('div', { class: 'fm-list', role: 'list' });
   const note = h('div', { class: 'muted small fm-note' });
-  const card = h('div', { class: 'card fm-card' }, h('div', { class: 'fm-tools' }, crumbs, filter), head, list, note);
-  const trashBox = h('div', { class: 'hidden' });
-  const pick = (attrs, tag) => h('input', { type: 'file', style: 'display:none', multiple: true, ...attrs, onchange: e => { fmUploads.add(path, [...e.target.files].map(file => ({ file, rel: tag ? file.webkitRelativePath : file.name }))); e.target.value = ''; } });
-  const pickFiles = pick({}), pickDir = pick({ webkitdirectory: '' }, true), pickPhoto = pick({ accept: 'image/*', capture: 'environment' });
-  const upBtn = h('button', { class: 'primary fm-wide', onclick: () => pickFiles.click() }, icon('upload', 16), 'Загрузить');
-  const newBtn = h('button', { class: 'fm-wide', onclick: e => createMenu(e.currentTarget) }, icon('plus', 16), 'Создать');
-  const trashBtn = h('button', { class: 'iconbtn', title: 'Корзина', 'aria-label': 'Корзина', onclick: () => goTo('files/' + FM_TRASH) }, icon('trash', 19));
-  const viewBtn = h('button', { class: 'iconbtn', title: 'Вид и настройки', 'aria-label': 'Вид и настройки', onclick: e => viewMenu(e.currentTarget) }, icon('sliders', 19));
-  const fab = h('button', { class: 'primary fm-fab', 'aria-label': 'Добавить', onclick: e => createMenu(e.currentTarget, true) }, icon('plus', 24));
-  const ph = pageHead('Файлы', '', trashBtn, viewBtn, newBtn, upBtn);
-  ph.classList.add('fm-page-h');
-  main.append(ph, card, trashBox, fab, pickFiles, pickDir, pickPhoto);
-  main.classList.add('fm-main');
+  const scroll = h('div', { class: 'fm-scroll' }, head, list, note);
+  const card = h('div', { class: 'card fm-card' }, h('div', { class: 'fm-tools' }, crumbs, tools), scroll);
 
   const full = e => e.root ? e.name : fmJoin(path, e.name);
   const chosen = () => entries.filter(e => sel.has(e.name));
@@ -367,6 +370,9 @@ async function pageFiles(main, _sub, rest) {
     const all = h('input', { type: 'checkbox', 'aria-label': 'Выбрать всё', checked: view.length && sel.size >= view.length, onchange: e => { sel = new Set(e.target.checked ? view.map(x => x.name) : []); paint(); } });
     head.replaceChildren(h('label', { class: 'fm-check' }, all), h('span'), col('name', 'Имя'), col('size', 'Размер', 'fm-size'), col('mod', 'Изменён', 'fm-date'), h('span', { class: 'fm-perms' }, 'Права'), h('span', { class: 'fm-owner' }, 'Владелец'), h('span'));
     head.classList.toggle('hidden', !path || !view.length);
+    head.classList.toggle('flat', grid());
+    const label = grid() ? 'Показать списком' : 'Показать плиткой';
+    gridBtn.replaceChildren(icon(grid() ? 'rows' : 'tiles', 18)); gridBtn.title = label; gridBtn.setAttribute('aria-label', label);
   }
   function apply() {
     const p = fmPrefs.get(), q = filter.value.trim().toLowerCase(), dir = p.desc ? -1 : 1;
@@ -382,7 +388,15 @@ async function pageFiles(main, _sub, rest) {
     note.textContent = !path ? '' : !view.length ? (entries.length ? 'Ничего не найдено' : 'Каталог пуст. Перетащите сюда файлы или нажмите «Загрузить».') :
       [dirs ? fmPlural(dirs, 'каталог', 'каталога', 'каталогов') : '', view.length - dirs ? fmPlural(view.length - dirs, 'файл', 'файла', 'файлов') + ', ' + fmtBytes(view.reduce((s, e) => s + (e.is_dir ? 0 : e.size), 0)) : ''].filter(Boolean).join(' · ');
   }
+  function tile(e, i) {
+    const kind = fmKind(e), ico = () => h('span', { class: 'fm-ico ' + kind }, icon(e.link && !e.is_dir ? 'link' : kind, 46));
+    const pic = h('div', { class: 'fm-thumb' }, fmHasThumb(e) ? h('img', { src: '/api/files/thumb?path=' + encodeURIComponent(full(e)) + '&v=' + e.t, alt: '', loading: 'lazy', draggable: 'false', onerror: () => pic.replaceChildren(ico()) }) : ico());
+    return h('div', { class: 'fm-tile' + (e.name.startsWith('.') ? ' dim' : ''), role: 'listitem', 'data-i': i, 'data-name': e.name, 'data-drop': e.is_dir && !e.broken ? full(e) : null, draggable: fine ? 'true' : null, style: `left:${i % cols * 100 / cols}%;width:${100 / cols}%;top:${Math.floor(i / cols) * rowH()}px;height:${rowH()}px` },
+      pic, h('a', { href: e.is_dir ? '#' + fmHash(full(e)) : '#', class: 'fm-tname', draggable: 'false', title: e.name }, e.name), h('span', { class: 'small ' + (e.broken ? 'fm-broken' : 'muted') }, e.broken ? '⚠ нет цели' : e.is_dir ? '' : fmtBytes(e.size)),
+      h('label', { class: 'fm-check' }, h('input', { type: 'checkbox', 'aria-label': 'Выбрать ' + e.name })), h('button', { class: 'iconbtn fm-more', 'aria-label': 'Действия: ' + e.name }, icon('more', 18)));
+  }
   function row(e, i) {
+    if (grid()) return tile(e, i);
     const kind = fmKind(e), day = e.mod ? fmtDate(e.mod).slice(0, -3) : '';
     return h('div', { class: 'fm-row' + (e.name.startsWith('.') ? ' dim' : ''), role: 'listitem', 'data-i': i, 'data-name': e.name, 'data-drop': e.is_dir && !e.broken ? full(e) : null, draggable: fine && !e.root ? 'true' : null, style: `top:${i * rowH()}px;height:${rowH()}px` },
       e.root ? h('span') : h('label', { class: 'fm-check' }, h('input', { type: 'checkbox', 'aria-label': 'Выбрать ' + e.name })),
@@ -396,20 +410,26 @@ async function pageFiles(main, _sub, rest) {
   }
   // большие каталоги рисуются окном вокруг видимой части
   function rows(force) {
-    const n = view.length, H = rowH(), top = -list.getBoundingClientRect().top;
-    const a = n <= 300 ? 0 : Math.max(0, Math.min(n, Math.floor(top / H)) - 15), b = n <= 300 ? n : Math.min(n, Math.ceil((top + innerHeight) / H) + 15);
-    if (!force && a === first && b === last) return;
+    const was = cols; cols = grid() ? Math.max(2, Math.floor(list.clientWidth / (big.matches ? 104 : 132))) : 1;
+    const box = sh.two() ? scroll.getBoundingClientRect() : { top: 0, height: innerHeight };
+    const n = view.length, H = rowH(), top = box.top - list.getBoundingClientRect().top, spare = cols > 1 ? 4 : 15;
+    const a = n <= 300 ? 0 : Math.max(0, Math.min(n, (Math.floor(top / H) - spare) * cols)), b = n <= 300 ? n : Math.max(a, Math.min(n, (Math.ceil((top + box.height) / H) + spare) * cols));
+    if (!force && was === cols && a === first && b === last) return;
     first = a; last = b;
-    list.style.height = n * H + 'px';
+    list.classList.toggle('grid', cols > 1);
+    list.style.height = Math.ceil(n / cols) * H + 'px';
     list.replaceChildren(...view.slice(a, b).map((e, k) => row(e, a + k)));
     marks();
   }
   function marks() {
-    list.querySelectorAll('.fm-row').forEach(r => { const on = sel.has(r.dataset.name); r.classList.toggle('sel', on); r.classList.toggle('cur', +r.dataset.i === cursor); const c = r.querySelector('input'); if (c) c.checked = on; });
+    for (const r of list.children) { const on = sel.has(r.dataset.name); r.classList.toggle('sel', on); r.classList.toggle('cur', +r.dataset.i === cursor); const c = r.querySelector('input'); if (c) c.checked = on; }
   }
   function paint() {
     marks();
     const all = head.querySelector('input'); if (all) { all.checked = view.length > 0 && sel.size >= view.length; all.indeterminate = sel.size > 0 && sel.size < view.length; }
+    card.classList.toggle('selecting', sel.size > 0);
+    if (sel.size && !unback) unback = onBack(() => { unback = null; clear(); }); else if (!sel.size && unback) { unback(); unback = null; }
+    if (sh.active !== pane) return;
     main.classList.toggle('selecting', sel.size > 0);
     document.body.classList.toggle('fm-selecting', sel.size > 0);
     const bar = fmDock().bar, c = fmClip.get(), es = chosen();
@@ -418,10 +438,10 @@ async function pageFiles(main, _sub, rest) {
       const size = es.reduce((s, e) => s + (e.is_dir ? 0 : e.size), 0);
       bar.replaceChildren(h('div', { class: 'card fm-act' }, h('div', { class: 'row' }, h('button', { class: 'iconbtn', 'aria-label': 'Снять выделение', onclick: clear }, '✕'), h('b', {}, 'Выбрано ' + sel.size), size ? h('span', { class: 'muted small' }, fmtBytes(size)) : null,
         h('button', { class: 'sm fm-all', onclick: () => { sel = new Set(view.map(x => x.name)); paint(); } }, 'Все')),
-        h('div', { class: 'row fm-acts' }, act('Копировать', () => take('copy', es)), act('Вырезать', () => take('move', es)), act('Скачать', () => download(es), 'fm-get'), act('Удалить', () => remove(es), 'danger'),
+        h('div', { class: 'row fm-acts' }, act('Копировать', () => take('copy', es)), act('Вырезать', () => take('move', es)), sh.other(pane) ? act(sh.arrow(pane) + ' В другую панель', () => across('copy'), 'fm-across') : null, act('Скачать', () => download(es), 'fm-get'), act('Удалить', () => remove(es), 'danger'),
           h('button', { class: 'sm', onclick: e => { const r = e.currentTarget.getBoundingClientRect(); entryMenu(es, { x: r.left, y: r.top - 260 }); } }, 'Ещё'))));
     } else if (c && c.paths.length) {
-      const here = path && path !== FM_TRASH;
+      const here = path && !sh.trash;
       bar.replaceChildren(h('div', { class: 'card fm-act' }, h('span', {}, (c.mode === 'copy' ? 'Копировать: ' : 'Перенести: ') + (c.paths.length === 1 ? fmBase(c.paths[0]) : fmObjects(c.paths.length))),
         h('div', { class: 'row' }, h('button', { class: 'primary sm', disabled: !here, onclick: guard(paste) }, 'Вставить сюда'), h('button', { class: 'sm', onclick: () => { fmClip.set(null); paint(); } }, 'Отмена'))));
     } else bar.replaceChildren();
@@ -430,56 +450,60 @@ async function pageFiles(main, _sub, rest) {
 
   // ---------- переходы ----------
   function drawCrumbs() {
-    const root = roots.filter(r => path === r || path.startsWith(r + '/')).sort((a, b) => b.length - a.length)[0];
-    const up = path && h('a', { class: 'iconbtn', href: '#' + (path === root ? 'files' : fmHash(fmParent(path))), 'aria-label': 'На уровень выше', title: 'На уровень выше', 'data-drop': path === root ? null : fmParent(path) }, icon('up', 17));
-    const parts = [h('a', { href: '#files' }, 'Каталоги')];
+    const root = sh.roots.filter(r => path === r || path.startsWith(r + '/')).sort((a, b) => b.length - a.length)[0];
+    const up = path && h('a', { class: 'iconbtn', 'data-go': path === root ? '' : fmParent(path), href: '#' + (path === root ? 'files' : fmHash(fmParent(path))), 'aria-label': 'На уровень выше', title: 'На уровень выше', 'data-drop': path === root ? null : fmParent(path) }, icon('up', 17));
+    const parts = [h('a', { href: '#files', 'data-go': '' }, 'Каталоги')];
     if (root) {
-      parts.push(h('a', { href: '#' + fmHash(root), 'data-drop': root }, root));
-      path.slice(root.length).split('/').filter(Boolean).reduce((p, s) => { p = fmJoin(p, s); parts.push(h('a', { href: '#' + fmHash(p), 'data-drop': p }, s)); return p; }, root);
+      parts.push(h('a', { href: '#' + fmHash(root), 'data-go': root, 'data-drop': root }, root));
+      path.slice(root.length).split('/').filter(Boolean).reduce((p, s) => { p = fmJoin(p, s); parts.push(h('a', { href: '#' + fmHash(p), 'data-go': p, 'data-drop': p }, s)); return p; }, root);
     }
     parts[parts.length - 1].classList.add('here');
     crumbs.replaceChildren(up || '', h('div', { class: 'fm-trail' }, parts.flatMap((p, i) => i ? [h('span', { class: 'muted' }, '›'), p] : [p])));
     const t = crumbs.lastChild; t.scrollLeft = t.scrollWidth;
   }
+  // у первой панели путь в адресной строке, у второй — в памяти вкладки
+  const go = p => { if (!second && location.hash !== '#' + (p ? fmHash(p) : 'files')) goTo(p ? fmHash(p) : 'files'); else return load(p); };
   async function load(p, keep) {
     const my = ++seq;
-    if (p === '/' + FM_TRASH || p === FM_TRASH) return showTrash(my);
     let r;
     try { r = await api('GET', '/files?path=' + encodeURIComponent(p)); } catch (e) {
       if (my !== seq || !main.isConnected) return;
       if (!p) throw e;
-      if (!roots.length) roots = (await api('GET', '/files')).roots;
-      const up = roots.some(x => p.startsWith(x + '/')) ? fmParent(p) : '';
+      if (!sh.roots.length) sh.update(await api('GET', '/files'));
+      const up = sh.roots.some(x => p.startsWith(x + '/')) ? fmParent(p) : '';
       toast(e.message, true);
-      history.replaceState(null, '', '#' + (up ? fmHash(up) : 'files')); // каталог удалили снаружи — поднимаемся
+      if (!second) history.replaceState(null, '', '#' + (up ? fmHash(up) : 'files')); // каталог удалили снаружи — поднимаемся
       return load(up);
     }
     if (my !== seq || !main.isConnected) return;
-    trashBox.classList.add('hidden'); card.classList.remove('hidden');
-    conf = r; roots = r.roots;
-    const moved = path !== r.path;
+    sh.update(r);
+    const was = path, moved = path !== r.path, folders = moved ? '' : entries.filter(e => e.is_dir).map(e => e.name).sort().join('/');
     path = r.path;
-    entries = path ? r.entries.map(e => ({ ...e, t: Date.parse(e.mod) })) : roots.map(name => ({ name, is_dir: true, root: true }));
-    if (!keep) { filter.value = ''; sel.clear(); if (moved) scrollTo(0, 0); }
-    for (const b of [upBtn, newBtn, fab]) b.classList.toggle('hidden', !path);
-    filter.classList.toggle('hidden', !path);
+    entries = path ? r.entries.map(e => ({ ...e, t: Date.parse(e.mod) })) : sh.roots.map(name => ({ name, is_dir: true, root: true }));
+    if (!keep) { filter.value = ''; sel.clear(); if (moved) { if (sh.two()) scroll.scrollTop = 0; else scrollTo(0, 0); } }
+    if (second) sessionStorage.setItem('gsp-pane2', path);
+    tools.classList.toggle('hidden', !path);
     if (moved || !keep) drawCrumbs();
     apply();
     if (r.truncated) note.textContent = 'Показаны первые ' + entries.length + ' записей: каталог слишком большой. ' + note.textContent;
-    document.title = (path ? fmBase(path) : 'Файлы') + ' — GoServerPanel';
+    if (want) { const n = want; want = ''; focus(n, true); } else if (moved && path && was.startsWith(path + '/')) focus(was.slice(path.length + 1).split('/')[0]); // вышли наверх — видно, откуда
+    if (!second) document.title = (path ? fmBase(path) : 'Файлы') + ' — GoServerPanel';
+    sh.loaded(pane, moved, !moved && folders !== entries.filter(e => e.is_dir).map(e => e.name).sort().join('/'));
   }
-  const reload = () => path === FM_TRASH ? load(FM_TRASH) : load(path, true);
-  const open = e => { if (e.broken) return toast('Цель ссылки недоступна: ' + e.link, true); if (e.is_dir) goTo(fmHash(full(e))); else if (e.special) props(e); else if (fmIsArchive(e)) fmArchiveView(full(e), path); else if (fmMediaKind(e)) fmMedia(view, e, path);
+  const reload = () => load(path, true);
+  function focus(name, select) { const i = view.findIndex(e => e.name === name); if (i < 0) return; cursor = anchor = i; if (select) sel = new Set([name]); reveal(i); paint(); }
+  const pick = p => { want = fmBase(p); return go(fmParent(p)); };
+  const open = e => { if (e.broken) return toast('Цель ссылки недоступна: ' + e.link, true); if (e.is_dir) return go(full(e)); else if (e.special) props(e); else if (fmIsArchive(e)) fmArchiveView(full(e), path); else if (fmMediaKind(e)) fmMedia(view, e, path);
     else if (isLog(e) || (e.size > 2 << 20 && fmKind(e) !== 'file') || (e.size > 2 << 20 && /^(txt|csv|out)$/.test(fmExt(e.name)))) return fmLog(full(e), e.size <= 2 << 20 ? guard(() => edit(e)) : null); else return edit(e); };
 
   // ---------- действия ----------
   const take = (mode, es) => { fmClip.set({ mode, paths: paths(es) }); sel.clear(); paint(); };
   async function paste() {
     const c = fmClip.get();
-    if (!c || !path || path === FM_TRASH) return;
+    if (!c || !path || sh.trash) return;
     if (await fmOp({ action: c.mode, paths: c.paths, dest: path })) { fmClip.set(null); paint(); }
   }
-  const drop = (ps, dest, copy) => fmOp({ action: copy ? 'copy' : 'move', paths: ps, dest }).then(j => { if (j) clear(); });
+  const across = async action => { const o = sh.other(pane), es = chosen(); if (!o || !es.length) return; if (!o.path) return toast('В другой панели откройте каталог', true); if (await fmOp({ action, paths: paths(es), dest: o.path })) clear(); };
   async function download(es) {
     let url = '/api/files/download?path=' + encodeURIComponent(full(es[0]));
     if (es.length > 1 || es[0].is_dir) url = '/api/files/bundle/' + (await api('POST', '/files/bundle', { paths: paths(es) })).token;
@@ -492,7 +516,7 @@ async function pageFiles(main, _sub, rest) {
     n.addEventListener('keydown', e => { if (e.key === 'Enter') m.el.querySelector('button.primary').click(); });
     const dot = value.lastIndexOf('.'); n.setSelectionRange(0, dot > 0 ? dot : value.length);
   }
-  const show = async name => { await load(path, true); const i = view.findIndex(e => e.name === name); if (i >= 0) { sel = new Set([name]); cursor = anchor = i; reveal(i); paint(); } };
+  const show = async name => { await load(path, true); focus(name, true); };
   const create = dir => ask(dir ? 'Новый каталог' : 'Новый файл', '', 'Создать', async v => {
     await api('POST', '/files/create', { path: fmJoin(path, v), dir });
     if (dir) await show(v); else { await load(path, true); setTimeout(() => edit({ name: v }), 0); }
@@ -502,14 +526,14 @@ async function pageFiles(main, _sub, rest) {
     if (!es.length) return;
     const what = es.length === 1 ? '«' + es[0].name + '»' : fmObjects(es.length), ps = paths(es);
     const run = action => async () => { await fmOp({ action, paths: ps }); clear(); };
-    if (conf.trash && !forever) {
-      return modal('Удалить ' + what + '?', h('p', {}, `Из корзины можно восстановить в течение ${fmPlural(conf.trash_days, 'дня', 'дней', 'дней')}. Удалённое навсегда вернуть нельзя.`),
+    if (sh.conf.trash && !forever) {
+      return modal('Удалить ' + what + '?', h('p', {}, `Из корзины можно восстановить в течение ${fmPlural(sh.conf.trash_days, 'дня', 'дней', 'дней')}. Удалённое навсегда вернуть нельзя.`),
         [{ label: 'Отмена' }, { label: 'Удалить навсегда', onclick: run('delete') }, { label: 'В корзину', primary: true, onclick: run('trash') }]);
     }
     modal('Удалить ' + what + ' навсегда?', h('p', {}, 'Восстановить будет нельзя.'), [{ label: 'Отмена' }, { label: 'Удалить навсегда', primary: true, onclick: run('delete') }]);
   }
   async function edit(e) {
-    try { await fmEdit(full(e), conf); } catch (err) { if (!err.data) throw err; return props(e, err.message); }
+    try { await fmEdit(full(e), sh.conf); } catch (err) { if (!err.data) throw err; return props(e, err.message); }
   }
   const isLog = e => /\.log(\.\d+)?$|(^|_)(access|error)_log$/i.test(e.name);
   async function props(e, why) {
@@ -526,12 +550,12 @@ async function pageFiles(main, _sub, rest) {
     const dirs = es.filter(e => e.is_dir), fs = es.filter(e => !e.is_dir);
     const fm = fmModeField('Файлы', fs[0] ? fs[0].perm : '644'), dm = fmModeField('Каталоги', dirs[0] ? dirs[0].perm : '755');
     const rec = check('Применить ко всему внутри каталогов', false);
-    const own = h('select', {}, h('option', { value: '' }, 'не менять (' + [...new Set(es.map(e => e.user))].join(', ') + ')'), [...new Set([conf.web_user, 'root'])].map(u => h('option', { value: u }, u)));
+    const own = h('select', {}, h('option', { value: '' }, 'не менять (' + [...new Set(es.map(e => e.user))].join(', ') + ')'), [...new Set([sh.conf.web_user, 'root'])].map(u => h('option', { value: u }, u)));
     const draw = () => { fm.el.classList.toggle('hidden', !fs.length && !rec.get()); };
     rec.input.addEventListener('change', draw); draw();
     modal('Права: ' + (es.length === 1 ? es[0].name : fmObjects(es.length)), h('div', {}, dirs.length ? rec.el : null, h('div', { class: 'fm-perms-grid' }, fm.el, dirs.length ? dm.el : null), field('Владелец', own),
       h('div', { class: 'chips' }, h('button', { class: 'sm', onclick: () => { fm.set('644'); dm.set('755'); } }, 'Обычные: 644 / 755'), h('button', { class: 'sm', onclick: () => { fm.set('600'); dm.set('700'); } }, 'Секретные: 600 / 700'),
-        dirs.length ? h('button', { class: 'sm', title: 'Владелец — пользователь сайта, права 644 и 755 для всего содержимого', onclick: () => { fm.set('644'); dm.set('755'); own.value = conf.web_user; rec.input.checked = true; draw(); } }, 'Исправить права сайта') : null)),
+        dirs.length ? h('button', { class: 'sm', title: 'Владелец — пользователь сайта, права 644 и 755 для всего содержимого', onclick: () => { fm.set('644'); dm.set('755'); own.value = sh.conf.web_user; rec.input.checked = true; draw(); } }, 'Исправить права сайта') : null)),
       [{ label: 'Отмена' }, { label: 'Применить', primary: true, onclick: async () => {
         const r = rec.get();
         await fmOp({ action: 'perms', paths: paths(es), file_mode: fs.length || r ? fm.get() : '', dir_mode: dirs.length ? dm.get() : '', owner: own.value, recursive: r }); clear();
@@ -539,6 +563,7 @@ async function pageFiles(main, _sub, rest) {
   }
 
   // ---------- меню ----------
+  const chooseAll = es => { sel = new Set(es.map(e => e.name)); paint(); };
   function entryMenu(es, at) {
     if (!es.length) return;
     const one = es.length === 1 && es[0];
@@ -546,65 +571,20 @@ async function pageFiles(main, _sub, rest) {
       one && { label: one.is_dir || fmIsArchive(one) || fmMediaKind(one) || isLog(one) ? 'Открыть' : 'Редактировать', icon: one.is_dir ? 'folder' : fmIsArchive(one) ? 'archive' : 'code', key: fine ? 'Enter' : '', run: () => open(one), disabled: one.broken },
       one && !one.is_dir && !one.special && /\.svg$/i.test(one.name) ? { label: 'Редактировать', icon: 'code', key: fine ? 'F4' : '', run: () => edit(one) } : null, one && !one.is_dir && !fmMediaKind(one) && !fmIsArchive(one) && !isLog(one) && !one.special && !one.broken ? { label: 'Конец файла', run: () => fmLog(full(one)) } : null,
       { label: es.length > 1 || one.is_dir ? 'Скачать архивом' : 'Скачать', run: () => download(es), disabled: one && (one.broken || one.special) },
-      one && !main.classList.contains('selecting') ? { label: 'Выделить', run: () => { sel = new Set([one.name]); paint(); } } : null, '-',
+      one && !card.classList.contains('selecting') ? { label: 'Выделить', run: () => { sel = new Set([one.name]); paint(); } } : null, '-',
       { label: 'Копировать', key: fine ? 'Ctrl C' : '', run: () => take('copy', es) }, { label: 'Вырезать', key: fine ? 'Ctrl X' : '', run: () => take('move', es) },
       { label: 'Дублировать', run: async () => { await fmOp({ action: 'copy', paths: paths(es), dest: path }); clear(); } },
       one && { label: 'Переименовать', key: fine ? 'F2' : '', run: () => rename(one) }, '-',
+      sh.other(pane) ? { label: 'Копировать в другую панель', key: fine ? 'F5' : '', run: () => { chooseAll(es); return across('copy'); } } : null, sh.other(pane) ? { label: 'Перенести в другую панель', key: fine ? 'F6' : '', run: () => { chooseAll(es); return across('move'); } } : null, sh.other(pane) ? '-' : null,
+      one && one.is_dir && !one.broken ? sh.favItem(full(one)) : null, one && one.is_dir && !one.broken ? { label: 'Искать здесь…', icon: 'search', run: () => fmSearch(sh, pane, full(one)) } : null,
       es.every(fmIsArchive) ? { label: 'Распаковать…', icon: 'archive', run: () => fmUnpack(paths(es), path, null, clear) } : null, { label: 'Создать архив…', icon: 'archive', run: () => fmPack(paths(es), path, clear) }, '-',
       { label: 'Права и владелец', run: () => perms(es) }, one && { label: 'Свойства', run: () => props(one) }, '-',
       { label: 'Удалить', icon: 'trash', danger: true, key: fine ? 'Del' : '', run: () => remove(es) }], at);
   }
-  const createItems = () => [{ label: 'Новый каталог', icon: 'folder', run: () => create(true) }, { label: 'Новый файл', icon: 'file', run: () => create(false) }, fine ? { label: 'Загрузить каталог', icon: 'upload', run: () => pickDir.click() } : null];
-  function createMenu(el, all) {
-    const r = el.getBoundingClientRect();
-    fmMenu('Добавить', [all && { label: 'Загрузить файлы', icon: 'upload', run: () => pickFiles.click() }, all && !fine && { label: 'Сделать фото', icon: 'image', run: () => pickPhoto.click() }, ...createItems()], all ? { x: r.right - 240, y: r.top - 240 } : fmUnder(el));
-  }
-  function viewMenu(el) {
-    const p = fmPrefs.get(), sort = (k, label) => ({ label, on: p.sort === k, run: () => { fmPrefs.set({ sort: k, desc: p.sort === k ? !p.desc : k === 'size' || k === 'mod' }); apply(); } });
-    fmMenu('Вид', [sort('name', 'По имени'), sort('size', 'По размеру'), sort('mod', 'По дате'), sort('type', 'По типу'), '-',
-      { label: 'Скрытые файлы', on: p.hidden, run: () => { fmPrefs.set({ hidden: !p.hidden }); apply(); } }, { label: 'Обновить', run: reload }, '-', { label: 'Настройки корзины', icon: 'trash', run: settings }], fmUnder(el));
-  }
-  async function settings() {
-    const t = await api('GET', '/files/trash');
-    const on = check('Использовать корзину', t.trash), days = h('input', { type: 'number', min: 1, max: 365, value: t.trash_days });
-    modal('Настройки корзины', h('div', {}, on.el, h('p', { class: 'muted small' }, 'Включена: при удалении панель спрашивает, убрать файлы в корзину или удалить навсегда. Отключена: файлы удаляются сразу после подтверждения.'),
-      field('Хранить, дней', days, 'Потом файлы удаляются автоматически. Место на диске до этого не освобождается.')), [{ label: 'Отмена' }, { label: 'Сохранить', primary: true, onclick: async () => {
-      await api('PUT', '/files/settings', { trash: on.get(), trash_days: +days.value });
-      toast('Сохранено'); await reload();
-      if (!on.get() && t.items.length) confirmBox(`В корзине осталось: ${fmObjects(t.items.length)}. Очистить её сейчас?`, async () => { await api('DELETE', '/files/trash'); toast('Корзина очищена'); await reload(); }, 'Очистить');
-    } }]);
-  }
-
-  // ---------- корзина ----------
-  async function showTrash(my) {
-    const t = await api('GET', '/files/trash');
-    if (my !== seq || !main.isConnected) return;
-    path = FM_TRASH; entries = []; view = []; conf = { ...conf, trash: t.trash, trash_days: t.trash_days }; sel.clear(); paint();
-    card.classList.add('hidden'); trashBox.classList.remove('hidden');
-    for (const b of [upBtn, newBtn, fab]) b.classList.add('hidden');
-    const restore = it => guard(async () => {
-      let decision = '';
-      for (;;) {
-        try { await api('POST', '/files/trash/' + it.id + '/restore', { decision }); break; } catch (e) {
-          if (!e.data || !e.data.conflicts) throw e;
-          const c = e.data.conflicts[0], a = await fmAsk({ ...c, options: c.options.filter(o => o !== 'skip') }, 0);
-          if (!a) return;
-          decision = a.decision;
-        }
-      }
-      toast('Восстановлено: ' + it.path); load(FM_TRASH);
-    });
-    trashBox.replaceChildren(h('div', { class: 'card' },
-      h('div', { class: 'row sp gap-b' }, h('div', { class: 'row' }, h('a', { class: 'btn sm', href: '#files' }, '← К файлам'), h('h2', { class: 'fm-h' }, 'Корзина')), h('div', { class: 'row' }, h('button', { class: 'sm', onclick: guard(settings) }, 'Настройки'),
-        t.items.length ? h('button', { class: 'sm danger', onclick: () => confirmBox('Очистить корзину? Восстановить файлы будет нельзя.', async () => { await api('DELETE', '/files/trash'); load(FM_TRASH); }, 'Очистить') }, 'Очистить') : null)),
-      h('p', { class: 'muted small' }, t.trash ? `Файлы хранятся ${fmPlural(t.trash_days, 'день', 'дня', 'дней')}, потом удаляются. Сейчас занято ${fmtBytes(t.items.reduce((s, i) => s + i.size, 0))}.` : 'Корзина отключена: новые файлы удаляются сразу.'),
-      table(['Имя', 'Удалён', 'Размер', ''], t.items.map(it => h('tr', { 'data-name': it.name }, h('td', { class: 'wrap' }, h('b', {}, it.name), h('div', { class: 'muted small mono wrap' }, it.path)), h('td', { class: 'small muted' }, fmtDate(it.time)), h('td', { class: 'small muted' }, fmtBytes(it.size)),
-        actionsCell(h('button', { class: 'sm', onclick: restore(it) }, 'Восстановить'), h('button', { class: 'sm danger', onclick: () => confirmBox('Удалить «' + it.name + '» навсегда?', async () => { await api('DELETE', '/files/trash/' + it.id); load(FM_TRASH); }) }, 'Удалить')))), 'Корзина пуста')));
-    document.title = 'Корзина — GoServerPanel';
-  }
+  const createItems = () => [{ label: 'Новый каталог', icon: 'folder', run: () => create(true) }, { label: 'Новый файл', icon: 'file', run: () => create(false) }, fine ? { label: 'Загрузить каталог', icon: 'upload', run: () => sh.pickDir() } : null];
 
   // ---------- мышь и касание ----------
-  const at = e => { const r = e.target.closest && e.target.closest('.fm-list > .fm-row'); return r ? { el: r, i: +r.dataset.i, e: view[+r.dataset.i] } : null; };
+  const at = e => { const r = e.target.closest && e.target.closest('.fm-list > [data-i]'); return r ? { el: r, i: +r.dataset.i, e: view[+r.dataset.i] } : null; };
   const toggle = i => { const n = view[i].name; if (sel.has(n)) sel.delete(n); else sel.add(n); anchor = cursor = i; paint(); };
   const range = (i, add) => { const [a, b] = [Math.min(anchor < 0 ? i : anchor, i), Math.max(anchor < 0 ? i : anchor, i)]; if (!add) sel.clear(); for (let k = a; k <= b; k++) sel.add(view[k].name); cursor = i; if (anchor < 0) anchor = i; paint(); };
   let press = 0, skipClick = false, start = null;
@@ -634,82 +614,68 @@ async function pageFiles(main, _sub, rest) {
     sel = new Set([r.e.name]); anchor = cursor = r.i; paint();
   });
   list.addEventListener('dblclick', e => { const r = at(e); if (r && !touch && !r.e.root && !e.target.closest('a, button, label')) guard(open)(r.e); });
+  crumbs.addEventListener('click', e => { const a = e.target.closest('[data-go]'); if (!a || !second || e.ctrlKey || e.metaKey) return; e.preventDefault(); guard(go)(a.dataset.go); });
   card.addEventListener('contextmenu', e => {
     if (e.target.closest('input')) return;
     e.preventDefault();
     if (touch) return; // долгое нажатие выделяет
     const r = at(e);
     if (r && r.e.root) return;
-    if (!r) { if (path) fmMenu('', [{ label: 'Вставить', key: 'Ctrl V', disabled: !fmClip.get(), run: paste }, '-', ...createItems()], { x: e.clientX, y: e.clientY }); return; }
+    if (!r) { if (path) fmMenu('', [sh.favItem(path), '-', { label: 'Вставить', key: 'Ctrl V', disabled: !fmClip.get(), run: paste }, '-', ...createItems()], { x: e.clientX, y: e.clientY }); return; }
     if (!sel.has(r.e.name)) { sel = new Set([r.e.name]); anchor = cursor = r.i; paint(); }
     entryMenu(chosen(), { x: e.clientX, y: e.clientY });
   });
 
-  // ---------- перетаскивание ----------
-  const TYPE = 'application/x-gsp-files';
-  const ours = e => e.dataTransfer.types.includes(TYPE), outside = e => e.dataTransfer.types.includes('Files') && !ours(e);
-  const unmark = () => main.querySelectorAll('.drop').forEach(x => x.classList.remove('drop'));
   list.addEventListener('dragstart', e => {
     const r = at(e); if (!r || r.e.root) return;
     if (!sel.has(r.e.name)) { sel = new Set([r.e.name]); paint(); }
-    e.dataTransfer.setData(TYPE, JSON.stringify(paths(chosen()))); e.dataTransfer.effectAllowed = 'copyMove';
+    sh.drag = pane; document.body.classList.add('fm-dragging');
+    e.dataTransfer.setData(FM_DRAG, JSON.stringify(paths(chosen()))); e.dataTransfer.effectAllowed = 'copyMove';
   });
-  card.addEventListener('dragover', e => {
-    const t = e.target.closest('[data-drop]');
-    if (!path || !(outside(e) || (ours(e) && t))) return unmark();
-    e.preventDefault(); unmark(); (t || card).classList.add('drop');
-    e.dataTransfer.dropEffect = outside(e) || e.ctrlKey ? 'copy' : 'move';
-  });
-  card.addEventListener('dragleave', e => { if (!card.contains(e.relatedTarget)) unmark(); });
-  card.addEventListener('drop', guard(async e => {
-    unmark(); const t = e.target.closest('[data-drop]'), dest = t ? t.dataset.drop : path;
-    if (!path) return;
-    if (ours(e)) { e.preventDefault(); const ps = JSON.parse(e.dataTransfer.getData(TYPE)); if (t && !ps.includes(dest)) await drop(ps, dest, e.ctrlKey); return; }
-    if (outside(e)) { e.preventDefault(); fmUploads.add(dest, await fmDropped(e.dataTransfer)); }
-  }));
+  list.addEventListener('dragend', () => { sh.drag = null; document.body.classList.remove('fm-dragging'); });
 
   // ---------- клавиши ----------
-  const reveal = i => { const y = list.getBoundingClientRect().top + i * rowH(); if (y < 130) scrollBy(0, y - 130); else if (y + rowH() > innerHeight - 110) scrollBy(0, y + rowH() - innerHeight + 110); rows(); };
+  const reveal = i => {
+    const two = sh.two(), box = two ? scroll.getBoundingClientRect() : { top: 0, bottom: innerHeight }, H = rowH(), y = list.getBoundingClientRect().top + Math.floor(i / cols) * H;
+    const lo = box.top + (two ? 40 : 130), hi = box.bottom - (two ? 90 : 110), by = y < lo ? y - lo : y + H > hi ? y + H - hi : 0;
+    if (by) { if (two) scroll.scrollTop += by; else scrollBy(0, by); }
+    rows();
+  };
   const keys = e => {
-    if (document.querySelector('.overlay, .ide') || e.target.closest('input:not([type=checkbox]), textarea, select') || path === FM_TRASH) return;
-    const mod = e.ctrlKey || e.metaKey, es = chosen(), go = f => { e.preventDefault(); guard(f)(); };
+    const mod = e.ctrlKey || e.metaKey, es = chosen(), run = f => { e.preventDefault(); guard(f)(); };
     if (mod && !e.shiftKey && !e.altKey) {
-      if (e.code === 'KeyA' && path) return go(() => { sel = new Set(view.map(x => x.name)); paint(); });
-      if (e.code === 'KeyC' && es.length && !String(getSelection())) return go(() => take('copy', es));
-      if (e.code === 'KeyX' && es.length) return go(() => take('move', es));
-      if (e.code === 'KeyV' && fmClip.get()) return go(paste);
+      if (e.code === 'KeyA' && path) return run(() => { sel = new Set(view.map(x => x.name)); paint(); });
+      if (e.code === 'KeyC' && es.length && !String(getSelection())) return run(() => take('copy', es));
+      if (e.code === 'KeyX' && es.length) return run(() => take('move', es));
+      if (e.code === 'KeyV' && fmClip.get()) return run(paste);
       return;
     }
     if (e.altKey || mod) return;
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    const step = { ArrowDown: cols, ArrowUp: -cols, Home: -view.length, End: view.length, ...(cols > 1 ? { ArrowRight: 1, ArrowLeft: -1 } : {}) }[e.key];
+    if (step) {
       if (!view.length) return;
-      const i = Math.max(0, Math.min(view.length - 1, cursor < 0 ? 0 : cursor + (e.key === 'ArrowDown' ? 1 : -1)));
-      return go(() => { if (view[i].root) cursor = i; else if (e.shiftKey) range(i); else { sel = new Set([view[i].name]); anchor = cursor = i; } reveal(i); paint(); });
+      const i = Math.max(0, Math.min(view.length - 1, cursor < 0 ? 0 : cursor + step));
+      return run(() => { if (view[i].root) cursor = i; else if (e.shiftKey) range(i); else { sel = new Set([view[i].name]); anchor = cursor = i; } reveal(i); paint(); });
     }
-    if (e.key === 'Enter' && cursor >= 0 && !e.target.closest('button, a')) return go(() => open(view[cursor]));
-    if (e.key === 'Backspace' && path) return go(() => goTo(roots.includes(path) ? 'files' : fmHash(fmParent(path))));
-    if (e.key === 'F2' && es.length === 1) return go(() => rename(es[0]));
-    if (e.key === 'F4' && es.length === 1 && !es[0].is_dir) return go(() => edit(es[0]));
-    if (e.key === 'Delete' && es.length) return go(() => remove(es, e.shiftKey));
-    if (e.key === '/' && path) return go(() => filter.focus());
-    if (e.key === 'Escape' && sel.size) return go(clear);
+    if (e.key === 'Enter' && cursor >= 0 && !e.target.closest('button, a')) return run(() => open(view[cursor]));
+    if (e.key === 'Backspace' && path) return run(() => go(sh.roots.includes(path) ? '' : fmParent(path)));
+    if (e.key === 'F2' && es.length === 1) return run(() => rename(es[0]));
+    if (e.key === 'F4' && es.length === 1 && !es[0].is_dir) return run(() => edit(es[0]));
+    if ((e.key === 'F5' || e.key === 'F6') && es.length && sh.other(pane)) return run(() => across(e.key === 'F5' ? 'copy' : 'move'));
+    if (e.key === 'Delete' && es.length) return run(() => remove(es, e.shiftKey));
+    if (e.key === '/' && path) return run(() => filter.focus());
+    if (e.key === 'Escape' && sel.size) return run(clear);
   };
-  const pasted = e => { if (path && path !== FM_TRASH && !document.querySelector('.overlay, .ide') && e.clipboardData.files.length) fmUploads.add(path, [...e.clipboardData.files].map(file => ({ file, rel: file.name === 'image.png' ? 'снимок-' + new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-') + '.png' : file.name }))); };
   let raf = 0;
-  const scrolled = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; rows(); }); };
-  const resized = () => rows(true);
-  const changed = guard(async () => { if (!document.querySelector('.ide')) await reload(); });
+  scroll.addEventListener('scroll', () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; rows(); }); }, { passive: true });
   filter.addEventListener('input', apply);
   filter.addEventListener('keydown', e => { if (e.key === 'Escape') { filter.value = ''; apply(); filter.blur(); } });
-  document.addEventListener('keydown', keys); document.addEventListener('paste', pasted);
-  addEventListener('scroll', scrolled, { passive: true }); addEventListener('resize', resized); addEventListener('gsp-files', changed);
-  filesNav = p => guard(load)(decode(p));
-  cleanups.push(() => {
-    filesNav = null; seq++; unpress();
-    document.removeEventListener('keydown', keys); document.removeEventListener('paste', pasted);
-    removeEventListener('scroll', scrolled); removeEventListener('resize', resized); removeEventListener('gsp-files', changed);
-    document.body.classList.remove('fm-selecting'); fmDock().bar.replaceChildren();
-  });
-  function decode(p) { try { return p.split('/').map(decodeURIComponent).join('/').replace(/(.)\/$/, '$1').replace(/^\/$/, ''); } catch (e) { return ''; } }
-  await load(decode(rest || ''));
+  card.addEventListener('pointerdown', () => sh.activate(pane), true); card.addEventListener('focusin', () => sh.activate(pane));
+  const pane = {
+    card, load, go, fit() { const t = crumbs.lastChild; if (t) t.scrollLeft = t.scrollWidth; rows(); }, reload, apply, rows, paint, clear, keys, createItems, pick, second,
+    get path() { return path; },
+    leave() { seq++; unpress(); if (unback) { unback(); unback = null; } },
+  };
+  sh.dropzone(card, pane);
+  return pane;
 }

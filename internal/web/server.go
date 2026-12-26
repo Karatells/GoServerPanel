@@ -103,6 +103,7 @@ func New(cfg *config.Config, st *store.Store, ui fs.FS) (*App, error) {
 	a.Files.TrashDir = filepath.Join(cfg.DataDir, "trash")
 	a.Files.UploadDir = filepath.Join(cfg.DataDir, "uploads")
 	a.Files.MaxUpload = cfg.FilesMaxUpload
+	a.loadRoots()
 	return a, nil
 }
 
@@ -465,6 +466,10 @@ func (a *App) Handler() http.Handler {
 	r("POST /api/files/create", lvlAdmin, a.handleFilesCreate)
 	r("POST /api/files/rename", lvlAdmin, a.handleFilesRename)
 	r("POST /api/files/op", lvlAdmin, a.handleFilesOp)
+	r("GET /api/files/search", lvlAdmin, a.handleFilesSearch)
+	r("GET /api/files/thumb", lvlAdmin, a.handleFilesThumb)
+	r("PUT /api/files/roots", lvlAdmin, a.handleFilesRoots)
+	r("PUT /api/files/favorites", lvlAdmin, a.handleFilesFavorites)
 	r("GET /api/files/tail", lvlAdmin, a.handleFilesTail)
 	r("GET /api/files/view", lvlAdmin, a.handleFilesView)
 	r("POST /api/files/check", lvlAdmin, a.handleFilesCheck)

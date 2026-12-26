@@ -31,7 +31,7 @@ func newBox(t *testing.T) *box {
 	}
 	m := New([]string{root})
 	m.TrashDir, m.UploadDir = filepath.Join(base, "data", "trash"), filepath.Join(base, "data", "uploads")
-	return &box{t, m, m.Roots[0]}
+	return &box{t, m, m.Roots()[0]}
 }
 
 func (b *box) p(rel string) string { return filepath.Join(b.root, rel) }
@@ -477,7 +477,7 @@ func TestOtherFilesystem(t *testing.T) {
 	if c, _ := os.Stat(shm); device(a) == device(c) {
 		t.Skip("одна файловая система")
 	}
-	b.m.Roots = append(b.m.Roots, shm)
+	b.m.SetRoots(append(b.m.Roots(), shm))
 	b.put("d/f", "1")
 	b.must(Op{Action: "move", Paths: []string{b.p("d")}, Dest: shm})
 	b.gone("d")
