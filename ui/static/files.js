@@ -469,7 +469,7 @@ async function pageFiles(main, _sub, rest) {
     document.title = (path ? fmBase(path) : 'Файлы') + ' — GoServerPanel';
   }
   const reload = () => path === FM_TRASH ? load(FM_TRASH) : load(path, true);
-  const open = e => { if (e.broken) return toast('Цель ссылки недоступна: ' + e.link, true); if (e.is_dir) goTo(fmHash(full(e))); else if (e.special) props(e); else edit(e); };
+  const open = e => { if (e.broken) return toast('Цель ссылки недоступна: ' + e.link, true); if (e.is_dir) goTo(fmHash(full(e))); else if (e.special) props(e); else if (fmIsArchive(e)) fmArchiveView(full(e), path); else edit(e); };
 
   // ---------- действия ----------
   const take = (mode, es) => { fmClip.set({ mode, paths: paths(es) }); sel.clear(); paint(); };
@@ -560,12 +560,13 @@ async function pageFiles(main, _sub, rest) {
     if (!es.length) return;
     const one = es.length === 1 && es[0];
     fmMenu(one ? one.name : 'Выбрано ' + es.length, [
-      one && { label: one.is_dir ? 'Открыть' : 'Редактировать', icon: one.is_dir ? 'folder' : 'code', key: fine ? 'Enter' : '', run: () => open(one), disabled: one.broken },
+      one && { label: one.is_dir || fmIsArchive(one) ? 'Открыть' : 'Редактировать', icon: one.is_dir ? 'folder' : fmIsArchive(one) ? 'archive' : 'code', key: fine ? 'Enter' : '', run: () => open(one), disabled: one.broken },
       { label: es.length > 1 || one.is_dir ? 'Скачать архивом' : 'Скачать', run: () => download(es), disabled: one && (one.broken || one.special) },
       one && !main.classList.contains('selecting') ? { label: 'Выделить', run: () => { sel = new Set([one.name]); paint(); } } : null, '-',
       { label: 'Копировать', key: fine ? 'Ctrl C' : '', run: () => take('copy', es) }, { label: 'Вырезать', key: fine ? 'Ctrl X' : '', run: () => take('move', es) },
       { label: 'Дублировать', run: async () => { await fmOp({ action: 'copy', paths: paths(es), dest: path }); clear(); } },
       one && { label: 'Переименовать', key: fine ? 'F2' : '', run: () => rename(one) }, '-',
+      es.every(fmIsArchive) ? { label: 'Распаковать…', icon: 'archive', run: () => fmUnpack(paths(es), path, null, clear) } : null, { label: 'Создать архив…', icon: 'archive', run: () => fmPack(paths(es), path, clear) }, '-',
       { label: 'Права и владелец', run: () => perms(es) }, one && { label: 'Свойства', run: () => props(one) }, '-',
       { label: 'Удалить', icon: 'trash', danger: true, key: fine ? 'Del' : '', run: () => remove(es) }], at);
   }

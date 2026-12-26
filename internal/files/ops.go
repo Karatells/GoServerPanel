@@ -22,7 +22,7 @@ const reserve = 64 << 20 // столько места всегда остаёт�
 
 // Op — операция над выбранными объектами.
 type Op struct {
-	Action    string            `json:"action"` // copy | move | delete | trash | perms
+	Action    string            `json:"action"` // copy | move | delete | trash | perms | archive | extract
 	Paths     []string          `json:"paths"`
 	Dest      string            `json:"dest"`
 	Decisions map[string]string `json:"decisions"` // путь → replace | skip | rename | merge | merge_skip
@@ -30,7 +30,17 @@ type Op struct {
 	DirMode   string            `json:"dir_mode"`
 	Owner     string            `json:"owner"`
 	Recursive bool              `json:"recursive"`
-	User      string            `json:"-"` // кто удалил — для корзины
+	// архивы
+	Name    string   `json:"name"`    // имя архива; при распаковке — новый каталог, пусто — прямо в Dest
+	Format  string   `json:"format"`  // zip | tar | tar.gz | tar.bz2 | tar.xz | tar.zst | 7z
+	Level   int      `json:"level"`   // 1–9
+	Exclude []string `json:"exclude"` // маски имён, не попадающих в архив
+	Items   []string `json:"items"`   // что распаковать, пусто — всё
+	Base    string   `json:"base"`    // каталог внутри архива, от которого отсчитываются пути
+	Exists  string   `json:"exists"`  // занятые имена при распаковке: rename | merge | merge_skip
+	Trust   bool     `json:"trust"`   // не проверять степень сжатия
+
+	User string `json:"-"` // кто удалил — для корзины
 }
 
 // Conflict — имя, занятое в каталоге назначения.
@@ -148,6 +158,10 @@ func (m *Manager) Check(op *Op) ([]Conflict, error) {
 	}
 	switch op.Action {
 	case "copy", "move":
+	case "archive":
+		return m.checkArchive(op)
+	case "extract":
+		return nil, m.checkExtract(op)
 	case "delete", "trash", "perms":
 		if op.Action == "perms" {
 			if _, err := parsePerms(op); err != nil {
@@ -235,6 +249,10 @@ func (m *Manager) Exec(ctx context.Context, op Op, report func(jobs.Progress), w
 	switch op.Action {
 	case "copy", "move":
 		err = m.transferAll(r, op)
+	case "archive":
+		err = m.archive(r, op)
+	case "extract":
+		err = m.extract(r, op)
 	case "delete":
 		err = m.each(r, op.Paths, func(l loc) error { return r.remove(l) })
 	case "trash":

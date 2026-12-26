@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"goserverpanel/internal/execx"
 	"goserverpanel/internal/files"
 	"goserverpanel/internal/jobs"
 	"goserverpanel/internal/store"
@@ -173,7 +174,7 @@ func (a *App) handleFilesRename(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-var opTitle = map[string]string{"copy": "Копирование", "move": "Перенос", "delete": "Удаление", "trash": "Удаление в корзину", "perms": "Изменение прав"}
+var opTitle = map[string]string{"copy": "Копирование", "move": "Перенос", "delete": "Удаление", "trash": "Удаление в корзину", "perms": "Изменение прав", "archive": "Создание архива", "extract": "Распаковка"}
 
 func (a *App) handleFilesOp(w http.ResponseWriter, r *http.Request) {
 	var op files.Op
@@ -209,6 +210,9 @@ func (a *App) handleFilesOp(w http.ResponseWriter, r *http.Request) {
 	if op.Dest != "" {
 		detail += " → " + op.Dest
 	}
+	if op.Name != "" {
+		detail += "/" + op.Name
+	}
 	if op.Action == "perms" {
 		detail += " " + strings.Join(strings.Fields(op.FileMode+" "+op.DirMode+" "+op.Owner), " ")
 	}
@@ -219,6 +223,50 @@ func (a *App) handleFilesOp(w http.ResponseWriter, r *http.Request) {
 			result = fileErr(err)
 		}
 		a.audit(r, "file."+op.Action, detail+": "+result)
+		return err
+	})
+	writeJSON(w, 200, map[string]any{"job": j.ID})
+}
+
+// ---------- архивы ----------
+
+func (a *App) handleArchiveList(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	list, partial, err := a.Files.ListArchive(ctx, r.URL.Query().Get("path"))
+	if err != nil {
+		fail(w, 400, fileErr(err))
+		return
+	}
+	writeJSON(w, 200, map[string]any{"entries": list, "partial": partial})
+}
+
+func (a *App) handleArchiveTools(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]any{"missing": files.MissingTools(), "packages": files.ArchiveTools})
+}
+
+func (a *App) handleArchiveInstall(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Tool string }
+	if !decode(w, r, &in) {
+		return
+	}
+	pkg, ok := files.ArchiveTools[in.Tool]
+	if !ok {
+		fail(w, 400, "неизвестная программа")
+		return
+	}
+	a.audit(r, "package.install", pkg)
+	j := a.Jobs.StartKind(filesJob, "Установка пакета "+pkg, func(ctx context.Context, j *jobs.Job) error {
+		ctx = context.WithoutCancel(ctx) // оборванный dpkg оставил бы пакеты полуустановленными
+		j.SetProgress(jobs.Progress{Current: "apt-get install " + pkg})
+		o := execx.Opts{Stdout: j, Env: []string{"DEBIAN_FRONTEND=noninteractive"}}
+		if _, err := a.Run.Do(ctx, o, "apt-get", "install", "-y", "--no-install-recommends", pkg); err == nil {
+			return nil
+		}
+		if _, err := a.Run.Do(ctx, o, "apt-get", "update"); err != nil {
+			return err
+		}
+		_, err := a.Run.Do(ctx, o, "apt-get", "install", "-y", "--no-install-recommends", pkg)
 		return err
 	})
 	writeJSON(w, 200, map[string]any{"job": j.ID})

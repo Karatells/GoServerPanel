@@ -408,6 +408,7 @@ func TestZip(t *testing.T) {
 	b.put("s/a.txt", "1")
 	b.put("s/d/b.txt", "2")
 	_ = os.Symlink("/etc/passwd", b.p("s/link"))
+	_ = syscall.Mkfifo(b.p("s/pipe"), 0o600)
 	var buf bytes.Buffer
 	if err := b.m.WriteZip(context.Background(), &buf, []string{b.p("s")}); err != nil {
 		t.Fatal(err)
@@ -419,8 +420,11 @@ func TestZip(t *testing.T) {
 	got := map[string]bool{}
 	for _, f := range z.File {
 		got[f.Name] = true
+		if f.Name == "s/link" && (f.Mode()&os.ModeSymlink == 0 || f.UncompressedSize64 != uint64(len("/etc/passwd"))) {
+			t.Error("ссылка должна остаться ссылкой, а не содержимым цели")
+		}
 	}
-	if !got["s/a.txt"] || !got["s/d/b.txt"] || got["s/link"] || !got["НЕ ВОШЛО В АРХИВ.txt"] {
+	if !got["s/a.txt"] || !got["s/d/b.txt"] || !got["s/link"] || got["s/pipe"] || !got["НЕ ВОШЛО В АРХИВ.txt"] {
 		t.Errorf("%v", got)
 	}
 }

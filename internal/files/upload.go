@@ -1,6 +1,7 @@
 package files
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -255,7 +256,9 @@ func (m *Manager) CancelUpload(id string) error {
 func (m *Manager) dropUpload(id string) error {
 	if _, l, err := m.readUpload(id); err == nil {
 		t := l.with(tmpPrefix + id)
-		_ = t.root.Remove(t.rel)
+		if t.exists() { // после сбоя здесь может остаться и каталог недоделанной распаковки
+			_ = (&run{ctx: context.Background()}).remove(t)
+		}
 		l.Close()
 	}
 	return os.Remove(m.metaPath(id))

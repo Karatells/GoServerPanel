@@ -399,6 +399,10 @@ pre.log.tall { max-height: 55vh; }
 .fm-bit { display: grid; place-items: center; min-height: 32px; cursor: pointer; }
 .fm-props td:first-child { white-space: nowrap; width: 1%; }
 
+.fm-arc-list { max-height: 50vh; overflow: auto; border: 1px solid var(--border); border-radius: 12px; margin-top: 8px; }
+.fm-arc-row { display: grid; grid-template-columns: 28px 24px minmax(0, 1fr) auto; gap: 8px; align-items: center; min-height: 40px; padding: 0 12px 0 8px; border-bottom: 1px solid var(--border); }
+.fm-arc-row:last-child { border-bottom: 0; }
+.fm-arc-row a { color: var(--text); text-decoration: none; font-weight: 500; }
 @media (max-width: 1099px) {
   .fm-row { grid-template-columns: 20px 22px minmax(0, 1fr) 84px 130px 40px; }
   .fm-perms, .fm-owner { display: none; }
