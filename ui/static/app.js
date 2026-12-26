@@ -94,8 +94,18 @@ const pageHead = (title, sub, ...actions) => h('div', { class: 'page-h' },
   h('div', { class: 'row' }, actions));
 const empty = (ic, title, text, ...actions) => h('div', { class: 'card empty' }, icon(ic, 36), h('h2', {}, title), h('p', { class: 'muted' }, text), h('div', { class: 'row center' }, actions));
 // переключатель вкладок: items = [[ключ, подпись, счётчик?]]
-function segmented(items, active, onPick) {
-  return h('div', { class: 'seg' }, items.map(([k, l, n]) => h('button', { class: k === active ? 'on' : '', 'data-key': k, onclick: () => onPick(k) }, l, n ? h('span', { class: 'count' }, n) : null)));
+// Полоса вкладок на узком экране прокручивается: выбранная вкладка должна быть видна сразу после отрисовки.
+function revealTab(strip, sel) {
+  requestAnimationFrame(() => {
+    const on = strip.querySelector(sel);
+    if (!on || strip.scrollWidth <= strip.clientWidth) return;
+    const a = on.getBoundingClientRect(), b = strip.getBoundingClientRect();
+    strip.scrollLeft += a.left + a.width / 2 - b.left - b.width / 2;
+  });
+  return strip;
+}
+function segmented(items, active, onPick, cls = '') {
+  return revealTab(h('div', { class: 'seg ' + cls }, items.map(([k, l, n]) => h('button', { class: k === active ? 'on' : '', 'data-key': k, onclick: () => onPick(k) }, l, n ? h('span', { class: 'count' }, n) : null))), '.on');
 }
 const actionsCell = (...btns) => h('td', { class: 'actions' }, h('div', { class: 'row end' }, btns));
 function table(head, rows, emptyText) {
@@ -349,7 +359,7 @@ function renderShell() {
         h('a', { class: 'iconbtn' + (section.id === 'settings' ? ' active' : ''), href: '#settings', title: 'Настройки' }, icon('sliders', 17)),
         h('button', { class: 'iconbtn', title: 'Сменить тему', onclick: toggleTheme }, icon('moon', 17)),
         h('button', { class: 'iconbtn', title: 'Выйти (' + ME.user.username + ')', onclick: logout }, icon('logout', 17)))),
-    section.tabs.length > 1 ? h('div', { class: 'subnav' }, section.tabs.map(t => h('a', { href: '#' + t[0], class: t === tab ? 'active' : '' }, t[1]))) : '',
+    section.tabs.length > 1 ? revealTab(h('div', { class: 'subnav' }, section.tabs.map(t => h('a', { href: '#' + t[0], class: t === tab ? 'active' : '' }, t[1]))), '.active') : '',
     main,
     h('nav', { class: 'bottomnav' }, visible.filter(s => s.id !== 'settings').map(s => link(s, 'item'))));
   document.title = tab[1] + ' — GoServerPanel';
@@ -947,7 +957,7 @@ async function siteLogs(s) {
   const pickView = v => { view = v; views.replaceChildren(segmented([['lines', 'Строки'], ['top', 'Сводка']], v, pickView)); draw(); };
   filter.addEventListener('input', draw);
   auto.input.addEventListener('change', () => { clearInterval(timer); if (auto.get()) timer = setInterval(() => { if (!pre.isConnected) return clearInterval(timer); if (!document.hidden) refresh(); }, 3000); });
-  modal('Логи: ' + s.domain, h('div', {}, h('div', { class: 'row sp' }, tabs, views, h('button', { class: 'sm', onclick: refresh }, 'Обновить')), filter, auto.el, sum, pre), [{ label: 'Закрыть' }], true);
+  modal('Логи: ' + s.domain, h('div', {}, h('div', { class: 'row sp gap-b' }, tabs, views, h('button', { class: 'sm', onclick: refresh }, 'Обновить')), filter, auto.el, sum, pre), [{ label: 'Закрыть' }], true);
   pickView('lines');
   pick('access');
 }
@@ -989,7 +999,7 @@ async function pagePHP(main, sub) {
   const cur = versions.find(v => v.version === ver);
   const body = h('div');
   main.append(pageHead('PHP', 'Версии, модули и настройки PHP-FPM'),
-    h('div', { class: 'seg versions' }, versions.map(v => h('button', { class: v.version === ver ? 'on' : '', 'data-key': v.version, onclick: () => goTo('php/' + v.version) }, h('span', { class: 'dot' + (v.installed ? ' ok' : '') }), v.version))), body);
+    revealTab(h('div', { class: 'seg versions' }, versions.map(v => h('button', { class: v.version === ver ? 'on' : '', 'data-key': v.version, onclick: () => goTo('php/' + v.version) }, h('span', { class: 'dot' + (v.installed ? ' ok' : '') }), v.version))), '.on'), body);
   if (!cur.installed) {
     body.append(empty('code', 'PHP ' + ver + ' не установлен', 'Будут установлены php' + ver + '-fpm, cli и common. Модули можно добавить после этого.',
       isAdmin() ? h('button', { class: 'primary', onclick: guard(async () => { const r = await api('POST', `/php/${ver}/install`); jobModal(r.job, 'Установка PHP ' + ver, () => renderShell()); }) }, 'Установить PHP ' + ver) : null));
@@ -1426,8 +1436,7 @@ async function pageWebServer(main, sub) {
   const nginxTest = guard(async () => { const r = await api('POST', '/nginx/test'); modal('nginx -t', h('pre', { class: 'log ' + (r.ok ? 'okbox' : 'errbox') }, r.output || (r.ok ? 'Конфигурация корректна' : '(пусто)'))); });
   const reload = guard(async () => { await api('POST', '/nginx/reload'); toast('nginx перезагружен'); });
   main.append(pageHead('Веб-сервер', 'Конфигурация nginx: общие настройки, файлы и отдельные домены', h('button', { onclick: nginxTest }, 'Проверить конфигурацию'), h('button', { class: 'primary', onclick: reload }, 'Перезагрузить nginx')),
-    h('div', { class: 'seg versions' }, [['settings', 'Основные настройки'], ['overview', 'Обзор'], ['tools', 'Инструменты'], ['objects', 'Upstream, кэш, зоны'], ['conf', 'nginx.conf'], ['files', 'conf.d и snippets'], ['sites', 'Домены'], ['history', 'История']].map(([k, l]) =>
-      h('button', { class: k === tab ? 'on' : '', 'data-key': k, onclick: () => goTo(k === 'settings' ? 'webserver' : 'webserver/' + k) }, l))), body);
+    segmented([['settings', 'Основные настройки'], ['overview', 'Обзор'], ['tools', 'Инструменты'], ['objects', 'Upstream, кэш, зоны'], ['conf', 'nginx.conf'], ['files', 'conf.d и snippets'], ['sites', 'Домены'], ['history', 'История']], tab, k => goTo(k === 'settings' ? 'webserver' : 'webserver/' + k), 'versions'), body);
   const n = await api('GET', '/nginx');
   if (!n.installed) { body.append(empty('server', 'nginx не установлен', 'Установите его на странице «Мои сайты».', h('a', { class: 'btn primary', href: '#sites' }, 'К сайтам'))); return; }
   draftBar();
@@ -1641,7 +1650,7 @@ async function pageSettings(main, sub) {
   const items = SETTINGS.filter(x => !x[2] || isAdmin());
   const tab = (items.find(x => x[0] === sub) || items[0])[0];
   const body = h('div');
-  main.append(pageHead('Настройки'), h('div', { class: 'seg versions' }, items.map(([k, l]) => h('button', { class: k === tab ? 'on' : '', 'data-key': k, onclick: () => goTo('settings/' + k) }, l))), body);
+  main.append(pageHead('Настройки'), revealTab(h('div', { class: 'seg versions' }, items.map(([k, l]) => h('button', { class: k === tab ? 'on' : '', 'data-key': k, onclick: () => goTo('settings/' + k) }, l))), '.on'), body);
   ({ profile: profileCard, updates: updateCard, gate: siteUsersCard, users: usersCard, audit: auditCard })[tab](body);
 }
 

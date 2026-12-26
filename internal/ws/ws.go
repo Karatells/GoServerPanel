@@ -30,6 +30,8 @@ type Conn struct {
 	c   net.Conn
 	br  *bufio.Reader
 	wmu sync.Mutex
+	// closed — кадр закрытия уже отправлен: после него слать данные нельзя (RFC 6455, 5.5.1).
+	closed bool
 }
 
 // Accept выполняет рукопожатие. Origin должен совпадать с Host (защита от CSWSH).
@@ -163,6 +165,10 @@ func (c *Conn) write(op int, data []byte) error {
 	}
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	if c.closed {
+		return net.ErrClosed
+	}
+	c.closed = op == opClose
 	_ = c.c.SetWriteDeadline(time.Now().Add(30 * time.Second))
 	if _, err := c.c.Write(append(hdr, data...)); err != nil {
 		return err
