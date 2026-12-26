@@ -197,12 +197,13 @@ type userDisk struct {
 }
 
 type diskData struct {
-	JWTSecret string     `json:"jwt_secret"`
-	Users     []userDisk `json:"users"`
-	SiteUsers []SiteUser `json:"site_users"`
-	Sites     []Site     `json:"sites"`
-	Certs     []CertMeta `json:"certs"`
-	Audit     []Audit    `json:"audit"`
+	Nginx     NginxGlobal `json:"nginx_global"`
+	JWTSecret string      `json:"jwt_secret"`
+	Users     []userDisk  `json:"users"`
+	SiteUsers []SiteUser  `json:"site_users"`
+	Sites     []Site      `json:"sites"`
+	Certs     []CertMeta  `json:"certs"`
+	Audit     []Audit     `json:"audit"`
 
 	Revoked map[string]int64 `json:"revoked,omitempty"`
 }
@@ -339,7 +340,7 @@ func Clip(v string, n int) string {
 }
 
 func toDisk(d Data) diskData {
-	dd := diskData{JWTSecret: d.JWTSecret, SiteUsers: d.SiteUsers, Sites: d.Sites, Certs: d.Certs, Audit: d.Audit, Revoked: d.Revoked}
+	dd := diskData{Nginx: d.Nginx, JWTSecret: d.JWTSecret, SiteUsers: d.SiteUsers, Sites: d.Sites, Certs: d.Certs, Audit: d.Audit, Revoked: d.Revoked}
 	for _, u := range d.Users {
 		dd.Users = append(dd.Users, userDisk{User: u, PassHash: u.PassHash, TOTPSecret: u.TOTPSecret})
 	}
@@ -347,7 +348,7 @@ func toDisk(d Data) diskData {
 }
 
 func fromDisk(dd diskData) Data {
-	d := Data{JWTSecret: dd.JWTSecret, SiteUsers: dd.SiteUsers, Sites: dd.Sites, Certs: dd.Certs, Audit: dd.Audit, Revoked: dd.Revoked}
+	d := Data{Nginx: dd.Nginx, JWTSecret: dd.JWTSecret, SiteUsers: dd.SiteUsers, Sites: dd.Sites, Certs: dd.Certs, Audit: dd.Audit, Revoked: dd.Revoked}
 	for _, u := range dd.Users {
 		u.User.PassHash, u.User.TOTPSecret = u.PassHash, u.TOTPSecret
 		d.Users = append(d.Users, u.User)
