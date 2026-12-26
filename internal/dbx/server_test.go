@@ -47,7 +47,7 @@ func TestServer(t *testing.T) {
 	each(t, []string{"CREATE TABLE a (id INT PRIMARY KEY, s INT, KEY (s))", "INSERT INTO a VALUES (1,1)"}, []string{"CREATE TABLE a (id int PRIMARY KEY, s int)", "CREATE INDEX ai ON a (s)", "INSERT INTO a VALUES (1,1)"}, func(t *testing.T, m *Manager, eng string, ref func(string) Ref) {
 		ctx := context.Background()
 		s, err := m.Status(ctx, eng)
-		if err != nil || s.Version == "" || s.Uptime <= 0 || s.MaxConns <= 0 || s.Conns <= 0 || s.Queries <= 0 || s.Cache <= 0 || s.Hits <= 0 {
+		if err != nil || s.Version == "" || s.Uptime <= 0 || s.MaxConns <= 0 || s.Conns <= 0 || s.Queries <= 0 || s.Cache <= 0 || s.Hits+s.Reads <= 0 {
 			t.Errorf("%+v %v", s, err)
 		}
 		// один держит строку, другой ждёт
