@@ -133,13 +133,19 @@ FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER 
 			c.Values = enumValues(c.Type)
 		}
 		extra := string(v[5])
+		maria := strings.Contains(strings.ToLower(string(v[9])), "maria")
+		c.Stored = strings.Contains(extra, "STORED GENERATED")
+		if !maria {
+			c.Generated = myUnescape.Replace(c.Generated) // MySQL хранит выражение с экранированными кавычками
+		}
 		c.Auto = strings.Contains(extra, "auto_increment")
 		if v[4] != nil {
 			d := string(v[4])
-			maria := strings.Contains(strings.ToLower(string(v[9])), "maria")
 			// MariaDB отдаёт готовое выражение, MySQL — строку без кавычек
-			if !maria && !strings.Contains(extra, "DEFAULT_GENERATED") && !numRe.MatchString(d) && c.Kind != kBit {
-				d = "'" + strings.ReplaceAll(d, "'", "''") + "'"
+			if !maria && strings.Contains(extra, "DEFAULT_GENERATED") {
+				d = myUnescape.Replace(d)
+			} else if !maria && !(numRe.MatchString(d) && dbNumeric(c.Kind)) && c.Kind != kBit {
+				d = Literal(MySQL, d)
 			}
 			if !maria || d != "NULL" {
 				c.Default = &d
@@ -236,6 +242,7 @@ FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`, r.DB,
 	}
 	if def, err := m.strs(ctx, MySQL, "", "SHOW CREATE TABLE "+r.sql(MySQL)); err == nil && len(def) > 0 {
 		t.Def = def[0][1]
+		columnChecks(t)
 	} else if ctx.Err() != nil {
 		return nil, err
 	}
@@ -266,6 +273,9 @@ WHERE k.TABLE_SCHEMA = ? AND k.TABLE_NAME = ? AND k.CONSTRAINT_TYPE = 'CHECK'`, 
 		return nil, err
 	}
 	for _, v := range rows {
+		if !maria {
+			v[1] = myUnescape.Replace(v[1])
+		}
 		t.Checks = append(t.Checks, Named{Name: v[0], Def: v[1]})
 	}
 	rows, err = m.strs(ctx, MySQL, "", "SELECT TRIGGER_NAME, ACTION_TIMING, EVENT_MANIPULATION, ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA = ? AND EVENT_OBJECT_TABLE = ? ORDER BY ACTION_ORDER", r.DB, r.Name)
@@ -292,3 +302,47 @@ func (m *Manager) myDefinition(ctx context.Context, typ string, r Ref) (string, 
 	}
 	return rows[0][col], nil
 }
+
+// myUnescape: MySQL 8 отдаёт выражения из information_schema с экранированными кавычками и чертами.
+var myUnescape = strings.NewReplacer(`\\`, `\`, `\'`, `'`)
+
+// columnChecks находит в CREATE TABLE проверки, записанные внутри столбцов: MariaDB так хранит, например, JSON.
+func columnChecks(t *Table) {
+	by := colMap(t.Columns)
+	for _, l := range strings.Split(t.Def, "\n") {
+		l = strings.TrimSuffix(strings.TrimSpace(l), ",")
+		if !strings.HasPrefix(l, "`") {
+			continue
+		}
+		toks := Split(MySQL, l)
+		if len(toks) != 1 {
+			continue
+		}
+		st := &toks[0]
+		c := by[unquoteIdent(st.tok(0))]
+		if c == nil {
+			continue
+		}
+		depth := 0
+		for i := range st.toks {
+			switch st.tok(i) {
+			case "(":
+				depth++
+			case ")":
+				depth--
+			}
+			if depth > 0 || st.toks[i].kind != tkWord && st.toks[i].kind != tkHint {
+				continue
+			}
+			switch w := st.word(i); {
+			case w == "CHECK" && st.tok(i+1) == "(":
+				c.Check = strings.TrimSpace(st.Text[st.toks[i+1].start:])
+				c.Check = c.Check[1 : len(c.Check)-1]
+			case w == "COMPRESSED", w == "ENCRYPTED", w == "COLUMN_FORMAT", w == "STORAGE", w == "SRID", strings.Contains(w, "SRID"), strings.Contains(w, "COLUMN_FORMAT"), w == "REF_SYSTEM_ID":
+				c.exotic = w
+			}
+		}
+	}
+}
+
+func dbNumeric(kind string) bool { return kind == kInt || kind == kDec || kind == kFloat }

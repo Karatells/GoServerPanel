@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -43,6 +44,7 @@ type App struct {
 	PHP     *php.Manager
 	DB      *databases.Manager
 	DBX     *dbx.Manager
+	Imports *files.Manager // файлы, присланные для загрузки в базу
 	PKI     *pki.PKI
 	Mon     *system.Monitor
 	procMon *system.ProcMonitor
@@ -57,6 +59,10 @@ type App struct {
 	termToken map[string]termGrant
 	elevated  map[string]time.Time // подтверждения паролем для опасных действий
 	bundles   map[string]bundle    // одноразовые ссылки на скачивание архивом
+	exports   map[string]*exportJob
+
+	connMu sync.Mutex
+	conns  map[string]*dbConn // открытые удалённые серверы
 }
 
 type attempt struct {
@@ -78,7 +84,7 @@ func New(cfg *config.Config, st *store.Store, ui fs.FS) (*App, error) {
 		Nginx:     &nginx.Manager{Cfg: cfg, Run: run, HistoryDir: filepath.Join(cfg.DataDir, "nginx", "history")},
 		PHP:       &php.Manager{Cfg: cfg, Run: run, SbinDir: sbinDir(cfg)},
 		DB:        &databases.Manager{Run: run, BackupDir: cfg.DataDir + "/backups"},
-		DBX:       &dbx.Manager{MySQLSocket: cfg.DBMySQLSocket, MySQLConf: "/root/.my.cnf", PGSocketDir: cfg.DBPostgresDir, PGUser: "postgres", PGOSUser: cfg.DBPostgresUser},
+		DBX:       &dbx.Manager{MySQLSocket: cfg.DBMySQLSocket, MySQLConf: "/root/.my.cnf", MySQLConfDir: cfg.DBMySQLConfDir, PGSocketDir: cfg.DBPostgresDir, PGUser: "postgres", PGOSUser: cfg.DBPostgresUser},
 		PKI:       pki.New(cfg.DataDir),
 		Mon:       system.NewMonitor(run, []string{"/", cfg.WWWRoot}),
 		procMon:   &system.ProcMonitor{},
@@ -107,6 +113,13 @@ func New(cfg *config.Config, st *store.Store, ui fs.FS) (*App, error) {
 	a.Files.UploadDir = filepath.Join(cfg.DataDir, "uploads")
 	a.Files.MaxUpload = cfg.FilesMaxUpload
 	a.loadRoots()
+	imports := filepath.Join(cfg.DataDir, "imports")
+	if err := os.MkdirAll(imports, 0o700); err != nil {
+		return nil, err
+	}
+	a.Imports = files.New([]string{imports})
+	a.Imports.UploadDir = filepath.Join(cfg.DataDir, "uploads-db")
+	a.Imports.MaxUpload = cfg.FilesMaxUpload
 	return a, nil
 }
 
@@ -159,6 +172,9 @@ func (a *App) audit(r *http.Request, action, detail string) {
 	user := "-"
 	if u := a.userFrom(r); u.Username != "" {
 		user = u.Username
+	}
+	if c := connOf(r); c != nil {
+		detail = c.name + ": " + detail
 	}
 	_ = a.Store.Update(func(d *store.Data) error {
 		d.Audit = append(d.Audit, store.Audit{Time: time.Now(), User: store.Clip(user, 64), IP: clientIP(r), Action: action, Detail: store.Clip(detail, 500)})
@@ -428,27 +444,77 @@ func (a *App) Handler() http.Handler {
 	r("PUT /api/php/{ver}/ini", lvlWrite, a.handlePHPIniPut)
 
 	r("GET /api/db", lvlAny, a.handleDBStatus)
-	r("GET /api/dbbackups", lvlAdmin, a.handleDBBackups)
-	r("GET /api/dbbackups/{file}", lvlAdmin, a.handleDBBackupDownload)
+	r("GET /api/dbbackups", lvlAdmin, a.onConn(a.handleDBBackups))
+	r("GET /api/dbbackups/{file}", lvlAdmin, a.onConn(a.handleDBBackupDownload))
 	r("POST /api/db/{engine}/install", lvlWrite, a.handleDBInstall)
-	r("GET /api/db/{engine}/databases", lvlAny, a.handleDBList)
-	r("POST /api/db/{engine}/databases", lvlWrite, a.handleDBCreate)
-	r("DELETE /api/db/{engine}/databases/{name}", lvlWrite, a.handleDBDrop)
-	r("POST /api/db/{engine}/databases/{name}/backup", lvlWrite, a.handleDBBackup)
-	r("POST /api/db/{engine}/databases/{name}/restore", lvlWrite, a.handleDBRestore)
-	r("GET /api/db/{engine}/users", lvlAny, a.handleDBUsers)
-	r("POST /api/db/{engine}/users", lvlWrite, a.handleDBUserCreate)
-	r("DELETE /api/db/{engine}/users/{name}", lvlWrite, a.handleDBUserDrop)
-	r("POST /api/db/{engine}/grant", lvlWrite, a.handleDBGrant)
+	r("GET /api/db/{engine}/databases", lvlAny, a.onConn(a.handleDBList))
+	r("POST /api/db/{engine}/databases", lvlWrite, a.onConn(a.handleDBCreate))
+	r("DELETE /api/db/{engine}/databases/{name}", lvlWrite, a.onConn(a.handleDBDrop))
+	r("POST /api/db/{engine}/databases/{name}/backup", lvlWrite, a.onConn(a.handleDBBackup))
+	r("POST /api/db/{engine}/databases/{name}/restore", lvlWrite, a.onConn(a.handleDBRestore))
+	r("GET /api/db/{engine}/users", lvlAny, a.onConn(a.handleDBUsers))
+	r("POST /api/db/{engine}/users", lvlWrite, a.onConn(a.handleDBUserCreate))
+	r("DELETE /api/db/{engine}/users/{name}", lvlWrite, a.onConn(a.handleDBUserDrop))
+	r("POST /api/db/{engine}/grant", lvlWrite, a.onConn(a.handleDBGrant))
 
-	r("GET /api/dbx/{c}/databases", lvlAdmin, a.handleDBXDatabases)
-	r("GET /api/dbx/{c}/objects", lvlAdmin, a.handleDBXObjects)
-	r("GET /api/dbx/{c}/table", lvlAdmin, a.handleDBXTable)
-	r("GET /api/dbx/{c}/definition", lvlAdmin, a.handleDBXDefinition)
-	r("POST /api/dbx/{c}/rows", lvlAdmin, a.handleDBXRows)
-	r("POST /api/dbx/{c}/count", lvlAdmin, a.handleDBXCount)
-	r("POST /api/dbx/{c}/labels", lvlAdmin, a.handleDBXLabels)
-	r("GET /api/dbx/{c}/cell", lvlAdmin, a.handleDBXCell)
+	r("GET /api/dbservers", lvlAdmin, a.handleDBServers)
+	r("GET /api/dbservers/key", lvlAdmin, a.handleDBServerKey)
+	r("POST /api/dbservers", lvlAdmin, a.handleDBServerSave)
+	r("DELETE /api/dbservers/{id}", lvlAdmin, a.handleDBServerDelete)
+	r("GET /api/dbx/{c}/databases", lvlAdmin, a.onConn(a.handleDBXDatabases))
+	r("GET /api/dbx/{c}/objects", lvlAdmin, a.onConn(a.handleDBXObjects))
+	r("GET /api/dbx/{c}/table", lvlAdmin, a.onConn(a.handleDBXTable))
+	r("GET /api/dbx/{c}/definition", lvlAdmin, a.onConn(a.handleDBXDefinition))
+	r("POST /api/dbx/{c}/rows", lvlAdmin, a.onConn(a.handleDBXRows))
+	r("POST /api/dbx/{c}/count", lvlAdmin, a.onConn(a.handleDBXCount))
+	r("POST /api/dbx/{c}/labels", lvlAdmin, a.onConn(a.handleDBXLabels))
+	r("GET /api/dbx/{c}/cell", lvlAdmin, a.onConn(a.handleDBXCell))
+	r("GET /api/dbx/{c}/lookup", lvlAdmin, a.onConn(a.handleDBXLookup))
+	r("POST /api/dbx/{c}/changes", lvlAdmin, a.onConn(a.handleDBXChanges))
+	r("POST /api/dbx/{c}/mass", lvlAdmin, a.onConn(a.handleDBXMass))
+	r("POST /api/dbx/{c}/ddl", lvlAdmin, a.onConn(a.handleDBXDDL))
+	r("GET /api/dbx/{c}/choices", lvlAdmin, a.onConn(a.handleDBXChoices))
+	r("GET /api/dbx/{c}/args", lvlAdmin, a.onConn(a.handleDBXArgs))
+	r("POST /api/dbx/{c}/rename", lvlAdmin, a.onConn(a.handleDBXRename))
+	r("GET /api/dbx/jobs", lvlAdmin, a.handleDBXJobs)
+	r("POST /api/dbx/jobs/{id}/cancel", lvlAdmin, a.handleDBXJobCancel)
+	r("POST /api/dbx/{c}/export", lvlAdmin, a.onConn(a.handleDBXExport))
+	r("GET /api/dbexport/{token}", lvlAdmin, a.handleDBXExportGet)
+	r("GET /api/dbexport/{token}/state", lvlAdmin, a.handleDBXExportState)
+	r("POST /api/dbupload", lvlAdmin, a.handleUploadStart)
+	r("GET /api/dbupload/{id}", lvlAdmin, a.handleUploadState)
+	r("PUT /api/dbupload/{id}", lvlAdmin, a.handleUploadChunk)
+	r("POST /api/dbupload/{id}/finish", lvlAdmin, a.handleUploadFinish)
+	r("DELETE /api/dbupload/{id}", lvlAdmin, a.handleUploadCancel)
+	r("POST /api/dbx/{c}/preview", lvlAdmin, a.onConn(a.handleDBXPreview))
+	r("POST /api/dbx/{c}/import", lvlAdmin, a.onConn(a.handleDBXImport))
+	r("POST /api/dbx/{c}/restore", lvlAdmin, a.onConn(a.handleDBXRestore))
+	r("POST /api/dbx/{c}/copy", lvlAdmin, a.onConn(a.handleDBXCopy))
+	r("GET /api/dbx/{c}/schedule", lvlAdmin, a.onConn(a.handleDBXSchedule))
+	r("PUT /api/dbx/{c}/schedule", lvlAdmin, a.onConn(a.handleDBXScheduleSet))
+	r("DELETE /api/dbbackups/{file}", lvlAdmin, a.onConn(a.handleDBBackupDelete))
+	r("GET /api/dbx/{c}/accounts", lvlAdmin, a.onConn(a.handleDBXAccounts))
+	r("GET /api/dbx/{c}/account", lvlAdmin, a.onConn(a.handleDBXAccount))
+	r("POST /api/dbx/{c}/account", lvlAdmin, a.onConn(a.handleDBXAccountOp))
+	r("GET /api/dbx/{c}/usage", lvlAdmin, a.onConn(a.handleDBXUsage))
+	r("GET /api/dbx/{c}/status", lvlAdmin, a.onConn(a.handleDBXStatus))
+	r("GET /api/dbx/{c}/processes", lvlAdmin, a.onConn(a.handleDBXProcesses))
+	r("POST /api/dbx/{c}/kill", lvlAdmin, a.onConn(a.handleDBXKill))
+	r("GET /api/dbx/{c}/variables", lvlAdmin, a.onConn(a.handleDBXVariables))
+	r("PUT /api/dbx/{c}/variables", lvlAdmin, a.onConn(a.handleDBXVariableSet))
+	r("GET /api/dbx/{c}/slow", lvlAdmin, a.onConn(a.handleDBXSlow))
+	r("DELETE /api/dbx/{c}/slow", lvlAdmin, a.onConn(a.handleDBXSlowReset))
+	r("GET /api/dbx/{c}/sizes", lvlAdmin, a.onConn(a.handleDBXSizes))
+	r("GET /api/dbx/{c}/names", lvlAdmin, a.onConn(a.handleDBXNames))
+	r("GET /api/dbx/{c}/schema", lvlAdmin, a.onConn(a.handleDBXSchema))
+	r("POST /api/dbx/{c}/search", lvlAdmin, a.onConn(a.handleDBXSearch))
+	r("POST /api/dbx/{c}/sessions", lvlAdmin, a.onConn(a.handleDBXSession))
+	r("DELETE /api/dbx/{c}/sessions/{id}", lvlAdmin, a.onConn(a.handleDBXSessionClose))
+	r("POST /api/dbx/{c}/sessions/{id}/run", lvlAdmin, a.onConn(a.handleDBXRun))
+	r("POST /api/dbx/{c}/sessions/{id}/cancel", lvlAdmin, a.onConn(a.handleDBXStop))
+	r("GET /api/dbx/{c}/queries", lvlAdmin, a.onConn(a.handleDBXQueries))
+	r("POST /api/dbx/{c}/queries", lvlAdmin, a.onConn(a.handleDBXQuerySave))
+	r("DELETE /api/dbx/{c}/queries/{id}", lvlAdmin, a.onConn(a.handleDBXQueryDelete))
 
 	r("GET /api/cms", lvlAny, a.handleCMSCatalog)
 	r("POST /api/cms/install", lvlWrite, a.handleCMSInstall)

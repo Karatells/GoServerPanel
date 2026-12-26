@@ -101,6 +101,11 @@ func (r *Runner) Query(ctx context.Context, name string, args ...string) (string
 	return r.run(ctx, Opts{Timeout: 2 * time.Minute}, name, args)
 }
 
+// QueryOpts — читающая команда со своим окружением.
+func (r *Runner) QueryOpts(ctx context.Context, o Opts, name string, args ...string) (string, error) {
+	return r.run(ctx, o, name, args)
+}
+
 func (r *Runner) QueryAs(ctx context.Context, user, name string, args ...string) (string, error) {
 	return r.run(ctx, Opts{Timeout: 2 * time.Minute, User: user}, name, args)
 }

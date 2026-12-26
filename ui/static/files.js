@@ -213,11 +213,11 @@ const fmUploads = {
     }
   },
   async one(it) {
-    const f = it.file, key = 'gsp-up:' + [it.dir, it.rel, f.size, f.lastModified].join('|');
+    const f = it.file, base = it.base || '/files/upload', key = 'gsp-up:' + [...(it.base ? [it.base] : []), it.dir, it.rel, f.size, f.lastModified].join('|');
     let id = localStorage.getItem(key), pos = 0;
-    if (id) { try { pos = (await api('GET', '/files/upload/' + id)).received; } catch (e) { id = null; } }
+    if (id) { try { pos = (await api('GET', base + '/' + id)).received; } catch (e) { id = null; } }
     if (!id) {
-      const u = await this.decide(it, decision => api('POST', '/files/upload', { dir: it.dir, name: it.rel, size: f.size, decision }));
+      const u = await this.decide(it, decision => api('POST', base, { dir: it.dir, name: it.rel, size: f.size, decision }));
       if (!u) return;
       id = u.id; localStorage.setItem(key, id);
     }
@@ -233,22 +233,22 @@ const fmUploads = {
         if (e.fatal || ++tries > 100) throw e;
         it.note = 'нет связи, повтор…'; this.draw();
         await new Promise(r => setTimeout(r, Math.min(1000 * tries, 10000)));
-        try { pos = (await api('GET', '/files/upload/' + id)).received; } catch (e2) { if (e2.data) throw e2; }
+        try { pos = (await api('GET', base + '/' + id)).received; } catch (e2) { if (e2.data) throw e2; }
       }
     }
-    if (it.stop) { localStorage.removeItem(key); await api('DELETE', '/files/upload/' + id).catch(() => { }); throw new Error('отменено'); }
-    await this.decide(it, decision => api('POST', '/files/upload/' + id + '/finish', { decision }));
-    if (it.state === 'skipped') await api('DELETE', '/files/upload/' + id).catch(() => { });
+    if (it.stop) { localStorage.removeItem(key); await api('DELETE', base + '/' + id).catch(() => { }); throw new Error('отменено'); }
+    it.result = await this.decide(it, decision => api('POST', base + '/' + id + '/finish', { decision }));
+    if (it.state === 'skipped') await api('DELETE', base + '/' + id).catch(() => { });
     localStorage.removeItem(key);
     it.sent = f.size;
   },
   send(it, id, pos, blob) {
     return new Promise((ok, no) => {
       const x = it.xhr = new XMLHttpRequest();
-      x.open('PUT', '/api/files/upload/' + id + '?offset=' + pos);
+      x.open('PUT', '/api' + (it.base || '/files/upload') + '/' + id + '?offset=' + pos);
       x.setRequestHeader('X-Requested-With', 'gsp');
       x.timeout = 10 * 60 * 1000;
-      x.upload.onprogress = e => { it.sent = pos + e.loaded; this.draw(); };
+      x.upload.onprogress = e => { it.sent = pos + e.loaded; if (it.onSent) it.onSent(it.sent); else this.draw(); };
       x.onerror = x.ontimeout = x.onabort = () => no(new Error('связь прервана'));
       x.onload = () => {
         let d = {}; try { d = JSON.parse(x.responseText); } catch (e) { /* не JSON */ }

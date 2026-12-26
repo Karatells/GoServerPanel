@@ -61,9 +61,11 @@ const (
 
 // builder собирает запрос и параметры в порядке их появления.
 type builder struct {
-	engine string
-	sb     strings.Builder
-	args   []any
+	engine  string
+	sb      strings.Builder
+	args    []any
+	literal bool // значения прямо в тексте: только для показа человеку
+	bare    bool // без псевдонима t: MariaDB не понимает его в DELETE
 }
 
 func (b *builder) w(s ...string) {
@@ -72,7 +74,29 @@ func (b *builder) w(s ...string) {
 	}
 }
 
+// Literal — значение в записи SQL.
+func Literal(engine string, v any) string {
+	switch x := v.(type) {
+	case nil:
+		return "NULL"
+	case []byte:
+		if engine == MySQL {
+			return "x'" + hex.EncodeToString(x) + "'"
+		}
+		return `'\x` + hex.EncodeToString(x) + "'"
+	}
+	s := strings.ReplaceAll(fmt.Sprint(v), "'", "''")
+	if engine == MySQL {
+		s = strings.ReplaceAll(s, `\`, `\\`)
+	}
+	return "'" + s + "'"
+}
+
 func (b *builder) arg(v any) {
+	if b.literal {
+		b.w(Literal(b.engine, v))
+		return
+	}
 	b.args = append(b.args, v)
 	if b.engine == Postgres {
 		b.w("$", strconv.Itoa(len(b.args)))
@@ -120,6 +144,9 @@ func (b *builder) val(c *Column, v string) error {
 // col — столбец в выражении. asText: сравнивать и сортировать как текст.
 func (b *builder) col(c *Column, asText bool) string {
 	n := "t." + Quote(b.engine, c.Name)
+	if b.bare {
+		n = n[2:]
+	}
 	if !asText {
 		return n
 	}
@@ -153,7 +180,11 @@ type Cond struct {
 type Filter struct {
 	Any   bool   `json:"any"`
 	Conds []Cond `json:"conds"`
+	SQL   string `json:"sql,omitempty"` // своё условие; кто может его передать, решает обработчик
 }
+
+// raw: в своём условии есть «?», который драйвер MySQL принял бы за параметр, поэтому значения пишутся прямо в текст.
+func (f Filter) raw(engine string) bool { return engine == MySQL && strings.Contains(f.SQL, "?") }
 
 var likeEsc = strings.NewReplacer("|", "||", "%", "|%", "_", "|_")
 
@@ -254,7 +285,7 @@ func (b *builder) cond(cols map[string]*Column, c Cond) error {
 }
 
 func (b *builder) where(cols map[string]*Column, f Filter) (bool, error) {
-	if len(f.Conds) == 0 {
+	if len(f.Conds) == 0 && f.SQL == "" {
 		return false, nil
 	}
 	if len(f.Conds) > 50 {
@@ -264,7 +295,18 @@ func (b *builder) where(cols map[string]*Column, f Filter) (bool, error) {
 	if f.Any {
 		sep = " OR "
 	}
-	b.w(" WHERE (")
+	b.w(" WHERE ")
+	if f.SQL != "" {
+		if err := checkExpr(b.engine, f.SQL); err != nil {
+			return false, err
+		}
+		b.w("(", f.SQL, "\n)") // перевод строки: в конце может стоять комментарий
+		if len(f.Conds) == 0 {
+			return true, nil
+		}
+		b.w(" AND ")
+	}
+	b.w("(")
 	for i, c := range f.Conds {
 		if i > 0 {
 			b.w(sep)

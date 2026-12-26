@@ -103,7 +103,7 @@ func (a *App) handlePHPIniPut(w http.ResponseWriter, r *http.Request) {
 // ---------- базы данных ----------
 
 func (a *App) handleDBStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, a.DB.Status())
+	writeJSON(w, 200, a.dbm(r).Status())
 }
 
 func (a *App) handleDBInstall(w http.ResponseWriter, r *http.Request) {
@@ -112,17 +112,17 @@ func (a *App) handleDBInstall(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "неизвестная СУБД")
 		return
 	}
-	if a.DB.Status()[eng].Installed {
+	if a.dbm(r).Status()[eng].Installed {
 		fail(w, 400, "СУБД уже установлена")
 		return
 	}
-	j := a.Jobs.Start("Установка СУБД "+eng, func(ctx context.Context, w io.Writer) error { return a.DB.Install(ctx, w, eng) })
+	j := a.Jobs.Start("Установка СУБД "+eng, func(ctx context.Context, w io.Writer) error { return a.dbm(r).Install(ctx, w, eng) })
 	a.audit(r, "db.install", eng)
 	a.jobResp(w, j.ID)
 }
 
 func (a *App) handleDBList(w http.ResponseWriter, r *http.Request) {
-	l, err := a.DB.ListDatabases(r.Context(), r.PathValue("engine"))
+	l, err := a.dbm(r).ListDatabases(r.Context(), r.PathValue("engine"))
 	if err != nil {
 		fail(w, 400, err.Error())
 		return
@@ -131,7 +131,7 @@ func (a *App) handleDBList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleDBUsers(w http.ResponseWriter, r *http.Request) {
-	l, err := a.DB.ListUsers(r.Context(), r.PathValue("engine"))
+	l, err := a.dbm(r).ListUsers(r.Context(), r.PathValue("engine"))
 	if err != nil {
 		fail(w, 400, err.Error())
 		return
@@ -151,20 +151,20 @@ func (a *App) handleDBCreate(w http.ResponseWriter, r *http.Request) {
 		if pass == "" {
 			pass = databases.GeneratePassword()
 		}
-		if err := a.DB.CreateUser(ctx, eng, in.User, pass); err != nil {
+		if err := a.dbm(r).CreateUser(ctx, eng, in.User, pass); err != nil {
 			fail(w, 400, err.Error())
 			return
 		}
 	}
-	if err := a.DB.CreateDatabase(ctx, eng, in.Name, in.Collation, in.User); err != nil {
+	if err := a.dbm(r).CreateDatabase(ctx, eng, in.Name, in.Collation, in.User); err != nil {
 		if in.User != "" {
-			_ = a.DB.DropUser(ctx, eng, in.User)
+			_ = a.dbm(r).DropUser(ctx, eng, in.User)
 		}
 		fail(w, 400, err.Error())
 		return
 	}
 	if in.User != "" {
-		if err := a.DB.Grant(ctx, eng, in.Name, in.User); err != nil {
+		if err := a.dbm(r).Grant(ctx, eng, in.Name, in.User); err != nil {
 			fail(w, 500, err.Error())
 			return
 		}
@@ -181,8 +181,14 @@ func (a *App) handleDBDrop(w http.ResponseWriter, r *http.Request) {
 	if a.needElevate(w, r, "Удаление базы: подтвердите паролем") {
 		return
 	}
-	a.DBX.Release(r.PathValue("engine"), r.PathValue("name"))
-	if err := a.DB.DropDatabase(r.Context(), r.PathValue("engine"), r.PathValue("name")); err != nil {
+	if r.URL.Query().Get("backup") == "1" {
+		if eng, name := r.PathValue("engine"), r.PathValue("name"); databases.ValidName(name) && (eng == databases.MySQL || eng == databases.Postgres) {
+			a.dropWithBackup(w, r, eng, name)
+			return
+		}
+	}
+	a.dbx(r).Release(r.PathValue("engine"), r.PathValue("name"))
+	if err := a.dbm(r).DropDatabase(r.Context(), r.PathValue("engine"), r.PathValue("name")); err != nil {
 		fail(w, 400, err.Error())
 		return
 	}
@@ -199,7 +205,7 @@ func (a *App) handleDBUserCreate(w http.ResponseWriter, r *http.Request) {
 	if in.Password == "" {
 		in.Password = databases.GeneratePassword()
 	}
-	if err := a.DB.CreateUser(r.Context(), eng, in.Name, in.Password); err != nil {
+	if err := a.dbm(r).CreateUser(r.Context(), eng, in.Name, in.Password); err != nil {
 		fail(w, 400, err.Error())
 		return
 	}
@@ -208,7 +214,7 @@ func (a *App) handleDBUserCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleDBUserDrop(w http.ResponseWriter, r *http.Request) {
-	if err := a.DB.DropUser(r.Context(), r.PathValue("engine"), r.PathValue("name")); err != nil {
+	if err := a.dbm(r).DropUser(r.Context(), r.PathValue("engine"), r.PathValue("name")); err != nil {
 		fail(w, 400, err.Error())
 		return
 	}
@@ -221,7 +227,7 @@ func (a *App) handleDBGrant(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in) {
 		return
 	}
-	if err := a.DB.Grant(r.Context(), r.PathValue("engine"), in.DB, in.User); err != nil {
+	if err := a.dbm(r).Grant(r.Context(), r.PathValue("engine"), in.DB, in.User); err != nil {
 		fail(w, 400, err.Error())
 		return
 	}
@@ -236,7 +242,7 @@ func (a *App) handleDBBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	j := a.Jobs.Start("Бэкап "+eng+"/"+name, func(ctx context.Context, w io.Writer) error {
-		f, err := a.DB.Backup(ctx, w, eng, name)
+		f, err := a.dbm(r).Backup(ctx, w, eng, name)
 		if err == nil {
 			io.WriteString(w, "Файл: "+f+"\n")
 		}
@@ -256,23 +262,23 @@ func (a *App) handleDBRestore(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "некорректное имя БД")
 		return
 	}
-	if _, err := a.DB.BackupPath(in.File); err != nil {
+	if _, err := a.dbm(r).BackupPath(in.File); err != nil {
 		fail(w, 400, err.Error())
 		return
 	}
 	j := a.Jobs.Start("Восстановление "+eng+"/"+name, func(ctx context.Context, w io.Writer) error {
-		return a.DB.Restore(ctx, w, eng, name, in.File)
+		return a.dbm(r).Restore(ctx, w, eng, name, in.File, false, nil)
 	})
 	a.audit(r, "db.restore", eng+"/"+name+" ← "+in.File)
 	a.jobResp(w, j.ID)
 }
 
 func (a *App) handleDBBackups(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, a.DB.ListBackups())
+	writeJSON(w, 200, a.dbm(r).ListBackups())
 }
 
 func (a *App) handleDBBackupDownload(w http.ResponseWriter, r *http.Request) {
-	p, err := a.DB.BackupPath(r.PathValue("file"))
+	p, err := a.dbm(r).BackupPath(r.PathValue("file"))
 	if err != nil {
 		fail(w, 400, err.Error())
 		return

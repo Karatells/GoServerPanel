@@ -49,6 +49,29 @@ var systemDBs = map[string]bool{
 type Manager struct {
 	Run       *execx.Runner
 	BackupDir string
+	// Remote готовит запуск программ для удалённого сервера: первые аргументы, окружение и уборка.
+	Remote func(ctx context.Context) (pre, env []string, done func(), err error)
+}
+
+// do запускает mysql, mysqldump, psql или pg_dump для нужного сервера.
+func (m *Manager) do(ctx context.Context, o execx.Opts, engine, name string, args ...string) (string, error) {
+	return m.with(ctx, o, engine, name, args, m.Run.Do)
+}
+
+func (m *Manager) with(ctx context.Context, o execx.Opts, engine, name string, args []string, run func(context.Context, execx.Opts, string, ...string) (string, error)) (string, error) {
+	o.User = user(engine)
+	if m.Remote != nil {
+		if !execx.Exists(name) {
+			return "", fmt.Errorf("на сервере с панелью нет программы %s: установите пакет %s", name, map[string]string{MySQL: "mariadb-client", Postgres: "postgresql-client"}[engine])
+		}
+		pre, env, done, err := m.Remote(ctx)
+		if err != nil {
+			return "", err
+		}
+		defer done()
+		o.User, o.Env, args = "", env, append(pre, args...)
+	}
+	return run(ctx, o, name, args...)
 }
 
 type Status struct {
@@ -62,6 +85,7 @@ type User struct {
 
 type Backup struct {
 	File string    `json:"file"`
+	Base string    `json:"base"` // имя базы, как оно записано в имени файла
 	Size int64     `json:"size"`
 	Time time.Time `json:"time"`
 }
@@ -134,20 +158,22 @@ func checkEngine(e string) error {
 }
 
 func (m *Manager) sql(ctx context.Context, engine, q string) (string, error) {
-	if engine == MySQL {
-		return m.Run.Query(ctx, "mysql", "-N", "-B", "-e", q)
+	name, args := "mysql", []string{"-N", "-B", "-e", q}
+	if engine == Postgres {
+		name, args = "psql", []string{"-tAX", "-c", q}
 	}
-	return m.Run.QueryAs(ctx, "postgres", "psql", "-tAX", "-c", q)
+	return m.with(ctx, execx.Opts{Timeout: 2 * time.Minute}, engine, name, args, m.Run.QueryOpts)
 }
 
 // exec — изменяющий запрос (учитывает dry-run). SQL передаётся через stdin,
 // чтобы пароли не попадали в журнал и список процессов.
 func (m *Manager) exec(ctx context.Context, engine, q string) error {
+	o := execx.Opts{Stdin: strings.NewReader(q + ";\n")}
 	var err error
 	if engine == MySQL {
-		_, err = m.Run.Do(ctx, execx.Opts{Stdin: strings.NewReader(q + ";\n")}, "mysql", "-N", "-B")
+		_, err = m.do(ctx, o, engine, "mysql", "-N", "-B")
 	} else {
-		_, err = m.Run.Do(ctx, execx.Opts{User: "postgres", Stdin: strings.NewReader(q + ";\n")}, "psql", "-v", "ON_ERROR_STOP=1", "-tAX")
+		_, err = m.do(ctx, o, engine, "psql", "-v", "ON_ERROR_STOP=1", "-tAX")
 	}
 	return err
 }
@@ -297,8 +323,8 @@ func (m *Manager) Grant(ctx context.Context, engine, db, user string) error {
 	return m.exec(ctx, engine, fmt.Sprintf(`GRANT ALL PRIVILEGES ON DATABASE %s TO "%s"`, quote(engine, db), user))
 }
 
-// Backup делает gzip-дамп в BackupDir и возвращает имя файла.
-func (m *Manager) Backup(ctx context.Context, w io.Writer, engine, db string) (string, error) {
+// Backup делает gzip-дамп в BackupDir и возвращает имя файла. tables — только эти таблицы; в PostgreSQL имена уже со схемой и кавычками.
+func (m *Manager) Backup(ctx context.Context, w io.Writer, engine, db string, tables ...string) (string, error) {
 	if err := checkEngine(engine); err != nil {
 		return "", err
 	}
@@ -308,25 +334,18 @@ func (m *Manager) Backup(ctx context.Context, w io.Writer, engine, db string) (s
 	if err := os.MkdirAll(m.BackupDir, 0o700); err != nil {
 		return "", err
 	}
-	name := fmt.Sprintf("%s_%s_%s.sql.gz", engine, unsafe.ReplaceAllString(db, "_"), time.Now().Format("20060102-150405"))
+	label := db
+	if len(tables) > 0 {
+		label += "." + strings.ReplaceAll(tables[0], `"`, "")
+	}
+	name := fmt.Sprintf("%s_%s_%s.sql.gz", engine, Label(label), time.Now().Format("20060102-150405"))
 	path := filepath.Join(m.BackupDir, name)
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return "", err
 	}
 	gz := gzip.NewWriter(f)
-	var o execx.Opts
-	var cmd string
-	var args []string
-	if engine == MySQL {
-		cmd, args = "mysqldump", []string{"--single-transaction", "--routines", "--events", "--", db}
-	} else {
-		cmd, args, o.User = "pg_dump", []string{"--clean", "--if-exists", "-d", pgConn(db)}, "postgres"
-	}
-	o.Stdout = gz
-	o.Timeout = dumpTimeout
-	fmt.Fprintf(w, "→ %s %s\n", cmd, strings.Join(args, " "))
-	_, err = m.Run.Do(ctx, o, cmd, args...)
+	err = m.Dump(ctx, gz, w, engine, db, DumpOpts{Tables: tables, Drop: true})
 	if cerr := gz.Close(); err == nil {
 		err = cerr
 	}
@@ -338,38 +357,6 @@ func (m *Manager) Backup(ctx context.Context, w io.Writer, engine, db string) (s
 		return "", err
 	}
 	return name, nil
-}
-
-// Restore загружает дамп из BackupDir в существующую БД.
-func (m *Manager) Restore(ctx context.Context, w io.Writer, engine, db, file string) error {
-	if err := checkEngine(engine); err != nil {
-		return err
-	}
-	if !ValidName(db) {
-		return fmt.Errorf("некорректное имя БД")
-	}
-	p, err := m.BackupPath(file)
-	if err != nil {
-		return err
-	}
-	f, err := os.Open(p)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	gz, err := gzip.NewReader(f)
-	if err != nil {
-		return err
-	}
-	defer gz.Close()
-	o := execx.Opts{Stdin: gz, Stdout: w, Timeout: dumpTimeout}
-	if engine == MySQL {
-		_, err = m.Run.Do(ctx, o, "mysql", "--", db)
-	} else {
-		o.User = "postgres"
-		_, err = m.Run.Do(ctx, o, "psql", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d", pgConn(db))
-	}
-	return err
 }
 
 func (m *Manager) BackupPath(file string) (string, error) {
@@ -387,7 +374,8 @@ func (m *Manager) ListBackups() []Backup {
 			continue
 		}
 		if info, err := e.Info(); err == nil {
-			res = append(res, Backup{File: e.Name(), Size: info.Size(), Time: info.ModTime()})
+			_, base := Parts(e.Name())
+			res = append(res, Backup{Base: base, File: e.Name(), Size: info.Size(), Time: info.ModTime()})
 		}
 	}
 	sort.Slice(res, func(i, j int) bool { return res[i].Time.After(res[j].Time) })

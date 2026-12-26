@@ -177,6 +177,68 @@ type SiteUser struct {
 	Created  time.Time `json:"created"`
 }
 
+// DBQuery — закладка SQL-редактора.
+type DBQuery struct {
+	ID     string    `json:"id"`
+	Engine string    `json:"engine"`
+	Name   string    `json:"name"`
+	DB     string    `json:"db"`
+	SQL    string    `json:"sql"`
+	User   string    `json:"user"`
+	Time   time.Time `json:"time"`
+}
+
+// DBPrefs — данные раздела «Базы».
+type DBPrefs struct {
+	Queries  []DBQuery  `json:"queries,omitempty"`
+	Schedule []DBBackup `json:"schedule,omitempty"`
+	Servers  []DBServer `json:"servers,omitempty"`
+}
+
+// DBServer — удалённый сервер баз.
+type DBServer struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Engine  string `json:"engine"`
+	Host    string `json:"host"`
+	Port    int    `json:"port"`
+	User    string `json:"user"`
+	Secret  string `json:"secret,omitempty"` // пароль, зашифрованный ключом из db.key
+	DB      string `json:"db,omitempty"`
+	TLS     string `json:"tls,omitempty"`
+	CA      string `json:"ca,omitempty"`
+	SSHHost string `json:"ssh_host,omitempty"`
+	SSHPort int    `json:"ssh_port,omitempty"`
+	SSHUser string `json:"ssh_user,omitempty"`
+}
+
+// DBBackup — копии базы по расписанию.
+type DBBackup struct {
+	Engine string `json:"engine"`
+	DB     string `json:"db"`
+	Every  string `json:"every"` // day, week
+	Day    int    `json:"day"`   // день недели, 0 — воскресенье
+	Hour   int    `json:"hour"`
+	Keep   int    `json:"keep"`
+	// Files — копии, сделанные по расписанию: только их удаляет ограничение Keep.
+	Files []string  `json:"files,omitempty"`
+	Since time.Time `json:"since"` // включено
+	Last  time.Time `json:"last"`  // последняя попытка
+	Error string    `json:"error,omitempty"`
+}
+
+// Due — наступило ли время очередной копии.
+func (s DBBackup) Due(now time.Time) bool {
+	at := time.Date(now.Year(), now.Month(), now.Day(), s.Hour, 0, 0, 0, now.Location())
+	if s.Every == "week" {
+		at = at.AddDate(0, 0, -((int(now.Weekday()) - s.Day + 7) % 7))
+	}
+	if at.After(now) {
+		at = at.AddDate(0, 0, map[bool]int{true: -7, false: -1}[s.Every == "week"])
+	}
+	return s.Last.Before(at) && s.Since.Before(at)
+}
+
 type Data struct {
 	Nginx     NginxGlobal `json:"nginx_global"`
 	Files     FilesPrefs  `json:"files"`
@@ -186,6 +248,7 @@ type Data struct {
 	Sites     []Site      `json:"sites"`
 	Certs     []CertMeta  `json:"certs"`
 	Audit     []Audit     `json:"audit"`
+	DB        DBPrefs     `json:"db"`
 	// Revoked — отозванные токены (jti → exp): выход действует и после перезапуска.
 	Revoked map[string]int64 `json:"revoked,omitempty"`
 }
@@ -206,6 +269,7 @@ type diskData struct {
 	Sites     []Site      `json:"sites"`
 	Certs     []CertMeta  `json:"certs"`
 	Audit     []Audit     `json:"audit"`
+	DB        DBPrefs     `json:"db"`
 
 	Revoked map[string]int64 `json:"revoked,omitempty"`
 }
@@ -342,7 +406,7 @@ func Clip(v string, n int) string {
 }
 
 func toDisk(d Data) diskData {
-	dd := diskData{Nginx: d.Nginx, Files: d.Files, JWTSecret: d.JWTSecret, SiteUsers: d.SiteUsers, Sites: d.Sites, Certs: d.Certs, Audit: d.Audit, Revoked: d.Revoked}
+	dd := diskData{Nginx: d.Nginx, Files: d.Files, JWTSecret: d.JWTSecret, SiteUsers: d.SiteUsers, Sites: d.Sites, Certs: d.Certs, Audit: d.Audit, DB: d.DB, Revoked: d.Revoked}
 	for _, u := range d.Users {
 		dd.Users = append(dd.Users, userDisk{User: u, PassHash: u.PassHash, TOTPSecret: u.TOTPSecret})
 	}
@@ -350,7 +414,7 @@ func toDisk(d Data) diskData {
 }
 
 func fromDisk(dd diskData) Data {
-	d := Data{Nginx: dd.Nginx, Files: dd.Files, JWTSecret: dd.JWTSecret, SiteUsers: dd.SiteUsers, Sites: dd.Sites, Certs: dd.Certs, Audit: dd.Audit, Revoked: dd.Revoked}
+	d := Data{Nginx: dd.Nginx, Files: dd.Files, JWTSecret: dd.JWTSecret, SiteUsers: dd.SiteUsers, Sites: dd.Sites, Certs: dd.Certs, Audit: dd.Audit, DB: dd.DB, Revoked: dd.Revoked}
 	for _, u := range dd.Users {
 		u.User.PassHash, u.User.TOTPSecret = u.PassHash, u.TOTPSecret
 		d.Users = append(d.Users, u.User)

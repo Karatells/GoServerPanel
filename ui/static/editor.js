@@ -196,7 +196,7 @@ function highlightCode(src, lang, errLine) {
 }
 
 // codeEditor: textarea с подсветкой. draftKey — под каким именем хранить несохранённое в браузере.
-function codeEditor(text, { tall, draftKey, onInclude, lang = 'nginx' } = {}) {
+function codeEditor(text, { tall, draftKey, onInclude, lang = 'nginx', suggest, keys: keyset } = {}) {
   const ta = h('textarea', { spellcheck: 'false', class: 'code', wrap: 'off', autocapitalize: 'none', autocomplete: 'off', 'aria-label': 'Текст конфигурации' });
   const pre = h('pre', { class: 'hl', 'aria-hidden': 'true' }), nums = h('pre', { class: 'nums', 'aria-hidden': 'true' });
   const hint = h('div', { class: 'ed-hint muted small' }), restored = h('div');
@@ -212,13 +212,13 @@ function codeEditor(text, { tall, draftKey, onInclude, lang = 'nginx' } = {}) {
   };
   const sync = () => { pre.scrollTop = ta.scrollTop; pre.scrollLeft = ta.scrollLeft; nums.scrollTop = ta.scrollTop; };
   const lineAt = () => { const before = ta.value.slice(0, ta.selectionStart).split('\n').length - 1; return ta.value.split('\n')[before] || ''; };
-  const word = () => /[A-Za-z_]*$/.exec(ta.value.slice(0, ta.selectionStart))[0];
-  const matches = () => { const w = word(); return lang === 'nginx' && w.length > 1 ? Object.keys(NGX_HINTS).filter(k => k.startsWith(w) && k !== w).slice(0, 8) : []; };
+  const word = () => (suggest ? /[\w$\u0080-\uffff]*$/ : /[A-Za-z_]*$/).exec(ta.value.slice(0, ta.selectionStart))[0];
+  const matches = () => { if (suggest) return suggest(ta.value, ta.selectionStart).slice(0, 8); const w = word(); return lang === 'nginx' && w.length > 1 ? Object.keys(NGX_HINTS).filter(k => k.startsWith(w) && k !== w).slice(0, 8) : []; };
   const complete = name => { const w = word(); ta.setRangeText(name, ta.selectionStart - w.length, ta.selectionStart, 'end'); ta.focus(); changed(); };
   const context = () => {
     const line = lineAt().trim(), name = line.split(/[\s{;]/)[0], list = matches(), inc = /^include\s+([^;]+);/.exec(line);
     hint.replaceChildren(
-      list.length ? h('span', {}, 'Дополнить (Tab): ', list.map(k => h('button', { class: 'sm', title: NGX_HINTS[k], onclick: () => complete(k) }, k)))
+      list.length ? h('span', {}, 'Дополнить (Tab): ', list.map(k => h('button', { class: 'sm', title: suggest ? null : NGX_HINTS[k], onmousedown: e => e.preventDefault(), onclick: () => complete(k) }, k)))
         : lang === 'nginx' && NGX_HINTS[name] ? h('span', {}, h('b', { class: 'mono' }, name), ' — ' + NGX_HINTS[name]) : '',
       inc && onInclude ? h('button', { class: 'sm', onclick: () => onInclude(inc[1].replace(/["']/g, '')) }, 'Открыть ' + inc[1]) : '');
   };
@@ -264,7 +264,7 @@ function codeEditor(text, { tall, draftKey, onInclude, lang = 'nginx' } = {}) {
     changed(); next();
   };
   const searchBar = h('details', { class: 'ed-search' }, h('summary', {}, 'Поиск и замена'), h('div', { class: 'row' }, find, h('button', { class: 'sm', onclick: next }, 'Дальше'), repl, h('button', { class: 'sm', onclick: replace(false) }, 'Заменить'), h('button', { class: 'sm', onclick: replace(true) }, 'Заменить все'), found));
-  const keys = h('div', { class: 'ed-keys' }, (lang === 'nginx' ? ['{', '}', ';', '$', 'Tab', '#', '"'] : ['Tab', '{', '}', '(', ')', '[', ']', '<', '>', ';', '$', '=', '"', "'", '/', '#']).map(k => h('button', { class: 'sm', onmousedown: e => e.preventDefault(), onclick: () => { ta.setRangeText(k === 'Tab' ? '    ' : k, ta.selectionStart, ta.selectionEnd, 'end'); ta.focus(); changed(); } }, k)));
+  const keys = h('div', { class: 'ed-keys' }, (keyset || lang === 'nginx' ? keyset || ['{', '}', ';', '$', 'Tab', '#', '"'] : ['Tab', '{', '}', '(', ')', '[', ']', '<', '>', ';', '$', '=', '"', "'", '/', '#']).map(k => h('button', { class: 'sm', onmousedown: e => e.preventDefault(), onclick: () => { ta.setRangeText(k === 'Tab' ? '    ' : k, ta.selectionStart, ta.selectionEnd, 'end'); ta.focus(); changed(); } }, k)));
   const wrap = h('div', { class: 'ed' + (tall ? ' tall' : '') }, nums, h('div', { class: 'ed-body' }, pre, ta));
   if (draftKey) {
     let saved = null;

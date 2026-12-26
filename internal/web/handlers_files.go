@@ -346,6 +346,14 @@ func (a *App) handleFilesJobCancel(w http.ResponseWriter, r *http.Request) {
 
 // ---------- загрузка ----------
 
+// uploads — куда идёт загрузка: в каталоги сайтов или во временный каталог импорта баз.
+func (a *App) uploads(r *http.Request) *files.Manager {
+	if strings.HasPrefix(r.URL.Path, "/api/dbupload") {
+		return a.Imports
+	}
+	return a.Files
+}
+
 func (a *App) handleUploadStart(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Dir, Name, Decision string
@@ -354,7 +362,10 @@ func (a *App) handleUploadStart(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in) {
 		return
 	}
-	u, c, err := a.Files.StartUpload(in.Dir, in.Name, in.Size, in.Decision)
+	if m := a.uploads(r); m == a.Imports { // имя выбирает браузер, каталог — панель
+		in.Dir, in.Name, in.Decision = m.Roots()[0], filepath.Base(in.Name), "rename"
+	}
+	u, c, err := a.uploads(r).StartUpload(in.Dir, in.Name, in.Size, in.Decision)
 	switch {
 	case err != nil:
 		filesFail(w, err)
@@ -366,7 +377,7 @@ func (a *App) handleUploadStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleUploadState(w http.ResponseWriter, r *http.Request) {
-	u, err := a.Files.UploadState(r.PathValue("id"))
+	u, err := a.uploads(r).UploadState(r.PathValue("id"))
 	if err != nil {
 		fail(w, 404, fileErr(err))
 		return
@@ -380,7 +391,7 @@ func (a *App) handleUploadChunk(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "некорректная позиция")
 		return
 	}
-	n, err := a.Files.UploadChunk(r.PathValue("id"), off, http.MaxBytesReader(w, r.Body, files.MaxChunk))
+	n, err := a.uploads(r).UploadChunk(r.PathValue("id"), off, http.MaxBytesReader(w, r.Body, files.MaxChunk))
 	if err != nil {
 		writeJSON(w, 409, map[string]any{"error": fileErr(err), "received": n})
 		return
@@ -393,14 +404,16 @@ func (a *App) handleUploadFinish(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in) {
 		return
 	}
-	p, c, err := a.Files.FinishUpload(r.PathValue("id"), in.Decision)
+	p, c, err := a.uploads(r).FinishUpload(r.PathValue("id"), in.Decision)
 	switch {
 	case err != nil:
 		filesFail(w, err)
 	case c != nil:
 		conflicts(w, *c)
 	default:
-		if p != "" {
+		if a.uploads(r) == a.Imports {
+			p = filepath.Base(p)
+		} else if p != "" {
 			a.audit(r, "file.upload", p)
 		}
 		writeJSON(w, 200, map[string]any{"path": p})
@@ -408,7 +421,7 @@ func (a *App) handleUploadFinish(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleUploadCancel(w http.ResponseWriter, r *http.Request) {
-	if err := a.Files.CancelUpload(r.PathValue("id")); err != nil {
+	if err := a.uploads(r).CancelUpload(r.PathValue("id")); err != nil {
 		fail(w, 400, fileErr(err))
 		return
 	}

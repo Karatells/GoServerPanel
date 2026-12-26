@@ -347,6 +347,9 @@ func TestMeta(t *testing.T) {
 		if err != nil || l["1"] != "Иванов" || len(l) != 2 {
 			t.Error(l, err)
 		}
+		if l, err := m.Lookup(ctx, eng, ref("cust"), "id", "иван"); err != nil || len(l) != 1 || l[0] != [2]string{"1", "Иванов"} {
+			t.Error(l, err)
+		}
 		if v, err := m.Table(ctx, eng, ref("v")); err != nil || v.Type != "view" || !strings.Contains(strings.ToLower(v.Def), "select") {
 			t.Error(v, err)
 		}

@@ -74,7 +74,7 @@ function modal(title, body, buttons, wide) {
         ev.target.disabled = true; err.style.display = 'none';
         try { const keep = await b.onclick(); if (keep !== false) close(); }
         catch (e) { err.textContent = e.message; err.style.display = 'block'; }
-        finally { ev.target.disabled = false; }
+        finally { ev.target.disabled = false; if (ov.isConnected && document.activeElement === document.body) ev.target.focus({ preventScroll: true }); } // иначе Esc не дойдёт до окна
       }
     }, b.label)));
   const ov = h('div', { class: 'overlay' }, h('div', { class: 'modal' + (wide ? ' wide' : ''), role: 'dialog' }, h('h2', {}, title), err, body, foot));
@@ -237,15 +237,19 @@ async function toolsTab(body) {
 const wsURL = p => (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + p;
 
 // Лог фоновой задачи (WebSocket с запасным опросом)
-function jobModal(jobId, title, onDone) {
+// onDone — работа закончилась, onClose(успех) — окно закрыли после этого.
+function jobModal(jobId, title, onDone, stopPath, onClose) {
   const pre = h('pre', { class: 'log' }, 'Подключение…\n');
   const status = h('span', { class: 'badge warn' }, 'выполняется');
-  const m = modal(title, h('div', {}, h('div', { class: 'row', style: 'margin-bottom:8px' }, status), pre), [{ label: 'Закрыть' }], true);
-  let finished = false, closed = false, first = true;
-  const done = () => { if (finished) return; finished = true; if (onDone) onDone(); };
+  const stopBtn = stopPath ? h('button', { class: 'sm danger', onclick: guard(() => api('POST', stopPath)) }, 'Остановить') : null;
+  const bar = h('div', { class: 'gap-b' });
+  const m = modal(title, h('div', {}, h('div', { class: 'row', style: 'margin-bottom:8px' }, status, stopBtn), bar, pre), [{ label: 'Закрыть' }], true);
+  let finished = false, closed = false, first = true, good = false;
+  const done = () => { if (finished) return; finished = true; bar.replaceChildren(); if (onDone) onDone(); };
   const show = j => {
-    status.textContent = j.status === 'done' ? 'готово' : j.status === 'failed' ? 'ошибка' : 'выполняется';
-    status.className = 'badge ' + (j.status === 'done' ? 'ok' : j.status === 'failed' ? 'err' : 'warn');
+    good = j.status === 'done';
+    status.textContent = { done: 'готово', failed: 'ошибка', cancelled: 'остановлено' }[j.status] || 'выполняется';
+    status.className = 'badge ' + (j.status === 'done' ? 'ok' : j.status === 'failed' ? 'err' : 'warn'); if (stopBtn && j.status !== 'running') stopBtn.remove();
     pre.textContent = j.output; pre.scrollTop = pre.scrollHeight;
   };
   // Запасной опрос: обрыв WebSocket не означает, что задача завершилась
@@ -261,12 +265,19 @@ function jobModal(jobId, title, onDone) {
     }
     setTimeout(poll, 1500);
   };
+  const gauge = async () => { // ход задачи приходит отдельно от вывода
+    if (finished || closed || !stopPath) return;
+    const j = await api('GET', '/jobs/' + jobId).catch(() => null), p = j && j.status === 'running' && j.progress;
+    bar.replaceChildren(p && p.total ? h('div', { class: 'bar' }, h('i', { style: 'width:' + Math.min(100, p.done / p.total * 100).toFixed(1) + '%' })) : '', p && p.total ? h('div', { class: 'muted small' }, fmtBytes(p.done) + ' из ' + fmtBytes(p.total)) : '');
+    setTimeout(gauge, 1000);
+  };
+  setTimeout(gauge, 700);
   const startPoll = () => { if (!polling) { polling = true; poll(); } };
   const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api/jobs/' + jobId + '/ws');
   ws.onmessage = ev => { if (first) { pre.textContent = ''; first = false; } pre.append(ev.data); pre.scrollTop = pre.scrollHeight; };
   ws.onclose = startPoll; ws.onerror = startPoll;
   const origRemove = m.el.remove.bind(m.el);
-  m.el.remove = () => { closed = true; try { ws.close(); } catch (e) { /* */ } origRemove(); done(); };
+  m.el.remove = () => { closed = true; try { ws.close(); } catch (e) { /* */ } origRemove(); const was = finished; done(); if (onClose && was) onClose(good); };
 }
 
 // Рискованное изменение nginx (порты, TLS, доступ) откатывается, если его не подтвердить.
@@ -547,11 +558,12 @@ async function updateBanner(holder) {
 // ---------- Обзор ----------
 async function pageDashboard(main) {
   const stats = h('div', { class: 'grid stats' }), info = h('span', { class: 'muted small' });
-  const svc = h('div'), ubar = h('div');
+  const svc = h('div'), ubar = h('div'), dbar = h('div');
   updateBanner(ubar);
+  if (isAdmin()) for (const e of ['mysql', 'postgres']) api('GET', `/dbx/${e}/schedule`).then(l => dbar.append(...dbPlanErrors(l))).catch(() => { });
   main.append(pageHead('Обзор', null,
     isAdmin() ? h('button', { class: 'primary', onclick: () => siteForm(null, () => goTo('sites')) }, '+ Добавить сайт') : null,
-    h('a', { class: 'btn', href: '#cms' }, 'Установить CMS')), ubar, stats,
+    h('a', { class: 'btn', href: '#cms' }, 'Установить CMS')), ubar, dbar, stats,
     h('div', { class: 'card' }, h('div', { class: 'row sp' }, h('h2', {}, 'Службы'), info), svc));
   const meter = (title, pct, big, note) => h('div', { class: 'card' }, h('h2', {}, title), h('div', { class: 'big' }, big),
     h('div', { class: 'bar' }, h('i', { class: pct > 90 ? 'crit' : pct > 75 ? 'hi' : '', style: 'width:' + Math.min(100, pct).toFixed(0) + '%' })), h('div', { class: 'muted small' }, note));

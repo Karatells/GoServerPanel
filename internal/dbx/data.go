@@ -35,13 +35,14 @@ type Query struct {
 	After  string `json:"after"`  // отметка последней строки: страница после неё
 	Before string `json:"before"` // отметка первой строки: страница перед ней
 	Last   bool   `json:"last"`
+	mark   string // одна строка по её метке
 }
 
 // Page — страница строк. Ячейка: строка, null или Cell.
 type Page struct {
 	Columns []*Column `json:"columns"`
 	Rows    [][]any   `json:"rows"`
-	Keys    []string  `json:"keys"` // метка строки для запроса значения целиком; пусто — ключа нет
+	Keys    []string  `json:"keys"` // метка строки: по ней строка находится для правки и чтения целиком
 	Sort    []Sort    `json:"sort"` // действующая сортировка
 	More    bool      `json:"more"`
 	First   string    `json:"first,omitempty"`
@@ -234,13 +235,97 @@ type plan struct {
 	keyset  bool
 	reverse bool
 	lens    []bool // за столбцом следует его длина
-	ident   int    // столбцов в метке строки; 0 — метки нет
+	ident   []ident
+}
+
+// ident — часть метки строки: что прочитать и как потом найти.
+type ident struct {
+	col  *Column
+	expr string
+	find string // выражение и оператор сравнения; пусто: столбец ключа
+	tail string
+}
+
+// idents: ключ; в PostgreSQL без ключа — место строки и отпечаток содержимого (место мог занять кто-то другой);
+// в MySQL без ключа — значения всех столбцов, длинные отпечатком.
+func (b *builder) idents(cols []*Column, key []string, ctid bool) (out []ident) {
+	other := &Column{Kind: kOther}
+	if len(key) > 0 {
+		for _, c := range pick(cols, key) {
+			x := b.col(c, false)
+			if b.engine == Postgres && c.Kind != kBin {
+				x += "::text"
+			}
+			out = append(out, ident{col: c, expr: x})
+		}
+		return out
+	}
+	if b.engine == Postgres {
+		if ctid {
+			out = []ident{{other, "t.ctid::text", "t.ctid = ", "::text::tid"}, {other, "md5(t::text)", "md5(t::text) = ", ""}}
+		}
+		return out
+	}
+	for _, c := range cols {
+		x := b.col(c, false)
+		switch {
+		case c.Kind == kGeo:
+			x = "MD5(ST_AsText(" + x + "))"
+		case c.long:
+			x = "MD5(" + x + ")"
+		case c.Kind == kFloat:
+			x = "CONCAT(" + x + ")"
+		case c.Kind == kBit:
+			x += "+0"
+		case c.Kind == kText, c.Kind == kEnum, c.Kind == kSet:
+			out = append(out, ident{other, x, "CONVERT(" + x + " USING utf8mb4) COLLATE utf8mb4_bin <=> ", ""})
+			continue
+		}
+		out = append(out, ident{other, x, x + " <=> ", ""})
+	}
+	return out
+}
+
+// byMark — условие «именно эта строка».
+func (b *builder) byMark(ids []ident, mark string) error {
+	if len(ids) == 0 {
+		return errors.New("строку этой таблицы нельзя найти однозначно")
+	}
+	v, err := decKey(mark, len(ids))
+	if err != nil {
+		return err
+	}
+	first := true
+	for i, x := range ids {
+		if x.find != "" && v[i] == nil && b.engine == Postgres {
+			continue
+		}
+		if !first {
+			b.w(" AND ")
+		}
+		first = false
+		if x.find == "" {
+			b.w(b.col(x.col, false), " = ")
+			if err := b.raw(x.col, v[i]); err != nil {
+				return err
+			}
+			continue
+		}
+		b.w(x.find)
+		if v[i] == nil {
+			b.w("NULL")
+		} else {
+			b.arg(string(v[i]))
+		}
+		b.w(x.tail)
+	}
+	return nil
 }
 
 // selectSQL строит выборку. Порядок в ответе: столбцы (с длинами), затем метка строки, затем столбцы сортировки.
 func selectSQL(engine string, q Query, cols []*Column, key []string, ctid bool) (*plan, error) {
 	by := colMap(cols)
-	b := &builder{engine: engine}
+	b := &builder{engine: engine, literal: q.Filter.raw(engine)}
 	p := &plan{b: b, reverse: q.Before != "" || q.Last}
 	var err error
 	if p.sort, p.keyset, err = order(engine, by, key, q.Sort); err != nil {
@@ -264,15 +349,14 @@ func selectSQL(engine string, q Query, cols []*Column, key []string, ctid bool) 
 			b.w("::text")
 		}
 	}
-	switch {
-	case len(key) > 0:
-		p.ident = len(key)
-		for _, k := range key {
-			full(by[k])
+	// При большом отступе PostgreSQL вычислял бы текст и для пропускаемых строк: сначала отбираем, потом читаем.
+	deep := engine == Postgres && q.Offset >= 1000 && q.After == "" && !p.reverse
+	p.ident = b.idents(cols, key, ctid)
+	for _, x := range p.ident {
+		if deep && strings.HasPrefix(x.expr, "md5(") {
+			x.expr = "NULL" // t здесь — вложенный запрос, отпечаток был бы другим
 		}
-	case ctid:
-		p.ident = 1
-		b.w(", t.ctid::text")
+		b.w(", ", x.expr)
 	}
 	if p.keyset {
 		for _, c := range p.sort {
@@ -280,8 +364,6 @@ func selectSQL(engine string, q Query, cols []*Column, key []string, ctid bool) 
 		}
 	}
 	b.w(" FROM ")
-	// При большом отступе PostgreSQL вычислял бы текст и для пропускаемых строк: сначала отбираем, потом читаем.
-	deep := engine == Postgres && q.Offset >= 1000 && q.After == "" && !p.reverse
 	if deep {
 		b.w("(SELECT ")
 		if ctid {
@@ -293,6 +375,12 @@ func selectSQL(engine string, q Query, cols []*Column, key []string, ctid bool) 
 	has, err := b.where(by, q.Filter)
 	if err != nil {
 		return nil, err
+	}
+	if q.mark != "" {
+		b.w(" WHERE ")
+		if err := b.byMark(p.ident, q.mark); err != nil {
+			return nil, err
+		}
 	}
 	if mark := q.After + q.Before; mark != "" {
 		if !p.keyset {
@@ -345,7 +433,10 @@ func unhex(v []byte) []byte {
 
 // bytesOf возвращает сами байты: PostgreSQL отдаёт bytea шестнадцатеричной записью.
 func bytesOf(engine string, c *Column, v []byte) []byte {
-	if v != nil && engine == Postgres && c.Kind == kBin {
+	if v == nil {
+		return nil
+	}
+	if engine == Postgres && c.Kind == kBin {
 		return unhex(v)
 	}
 	return append([]byte{}, v...)
@@ -372,6 +463,14 @@ func cell(engine string, c *Column, v []byte, size int64) any {
 	return s
 }
 
+func (m *Manager) hasCtid(ctx context.Context, engine string, r Ref, key []string) (bool, error) {
+	if engine != Postgres || len(key) > 0 {
+		return false, nil
+	}
+	rows, err := m.strs(ctx, engine, r.DB, "SELECT 1 "+pgFind+" WHERE c.relkind IN ('r','m')", r.Schema, r.Name)
+	return len(rows) > 0, err
+}
+
 // Rows читает страницу таблицы.
 func (m *Manager) Rows(ctx context.Context, engine string, q Query) (*Page, error) {
 	if q.Limit < 1 || q.Limit > MaxRows {
@@ -384,13 +483,9 @@ func (m *Manager) Rows(ctx context.Context, engine string, q Query) (*Page, erro
 	if err != nil {
 		return nil, err
 	}
-	ctid := false
-	if engine == Postgres && len(key) == 0 {
-		r, err := m.strs(ctx, engine, q.DB, "SELECT 1 "+pgFind+" WHERE c.relkind IN ('r','m')", q.Schema, q.Name)
-		if err != nil {
-			return nil, err
-		}
-		ctid = len(r) > 0
+	ctid, err := m.hasCtid(ctx, engine, q.Ref, key)
+	if err != nil {
+		return nil, err
 	}
 	p, err := selectSQL(engine, q, cols, key, ctid)
 	if err != nil {
@@ -428,10 +523,10 @@ func (m *Manager) Rows(ctx context.Context, engine string, q Query) (*Page, erro
 			}
 			return encKey(k)
 		}
-		if p.ident > 0 {
-			ks := []*Column{{Name: "ctid", Kind: kOther}}
-			if len(key) > 0 {
-				ks = pick(cols, key)
+		if len(p.ident) > 0 {
+			ks := make([]*Column, len(p.ident))
+			for j, x := range p.ident {
+				ks[j] = x.col
 			}
 			pg.Keys = append(pg.Keys, take(ks))
 		}
@@ -479,7 +574,7 @@ func (m *Manager) Count(ctx context.Context, engine string, r Ref, f Filter) (in
 	if err != nil {
 		return 0, err
 	}
-	b := &builder{engine: engine}
+	b := &builder{engine: engine, literal: f.raw(engine)}
 	b.w("SELECT COUNT(*) FROM ", r.sql(engine), " t")
 	if _, err := b.where(colMap(cols), f); err != nil {
 		return 0, err
@@ -516,31 +611,12 @@ func (m *Manager) Value(ctx context.Context, engine string, r Ref, column, mark 
 	}
 	lim := strconv.Itoa(CellLimit)
 	b.w("SELECT CASE WHEN ", b.size(c), " <= ", lim, " THEN ", x, " END, ", b.size(c), " FROM ", r.sql(engine), " t WHERE ")
-	if len(key) == 0 {
-		if engine == MySQL {
-			return nil, false, errors.New("у таблицы нет ключа: строку нельзя найти однозначно")
-		}
-		k, err := decKey(mark, 1)
-		if err != nil {
-			return nil, false, err
-		}
-		b.w("t.ctid = ")
-		b.arg(string(k[0]))
-		b.w("::text::tid")
-	} else {
-		k, err := decKey(mark, len(key))
-		if err != nil {
-			return nil, false, err
-		}
-		for i, kc := range pick(cols, key) {
-			if i > 0 {
-				b.w(" AND ")
-			}
-			b.w(b.col(kc, false), " = ")
-			if err := b.raw(kc, k[i]); err != nil {
-				return nil, false, err
-			}
-		}
+	ctid, err := m.hasCtid(ctx, engine, r, key)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := b.byMark(b.idents(cols, key, ctid), mark); err != nil {
+		return nil, false, err
 	}
 	b.w(" LIMIT 1")
 	found, big := false, false

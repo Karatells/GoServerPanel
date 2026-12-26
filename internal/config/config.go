@@ -30,6 +30,7 @@ type Config struct {
 	FilesRoots      []string
 	FilesMaxUpload  int64  // байт
 	DBMySQLSocket   string // сокет MySQL или MariaDB
+	DBMySQLConfDir  string // каталог, куда панель пишет настройки MySQL; пусто — найти самой
 	DBPostgresDir   string // каталог сокета PostgreSQL
 	DBPostgresUser  string // системный пользователь PostgreSQL
 	Shell           string
@@ -157,6 +158,7 @@ func Load(path string) (Config, error) {
 	str("php_etc_dir", &c.PHPEtcDir)
 	str("php_socket_dir", &c.PHPSocketDir)
 	str("db_mysql_socket", &c.DBMySQLSocket)
+	str("db_mysql_conf_dir", &c.DBMySQLConfDir)
 	str("db_postgres_dir", &c.DBPostgresDir)
 	str("db_postgres_user", &c.DBPostgresUser)
 	str("shell", &c.Shell)

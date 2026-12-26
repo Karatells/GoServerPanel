@@ -56,6 +56,14 @@ ORDER BY 1, 2`)
 	for _, r := range rows {
 		out = append(out, Object{Schema: r[0], Name: r[1], Type: r[2], ID: r[3], Rows: -1, Comment: r[4]})
 	}
+	rows, err = m.strs(ctx, Postgres, db, `SELECT n.nspname, t.typname, COALESCE(obj_description(t.oid, 'pg_type'), '') FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+WHERE t.typtype = 'e' AND `+pgUserNS+` AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e') ORDER BY 1, 2`)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		out = append(out, Object{Schema: r[0], Name: r[1], Type: "enum", Rows: -1, Comment: r[2]})
+	}
 	// пустые схемы тоже нужны в дереве
 	rows, err = m.strs(ctx, Postgres, db, `SELECT n.nspname FROM pg_namespace n WHERE `+pgUserNS+` ORDER BY 1`)
 	if err != nil {
@@ -249,6 +257,16 @@ func (m *Manager) pgDefinition(ctx context.Context, typ, id string, r Ref) (stri
 			return "", errors.New("объект не найден")
 		}
 		return rows[0][0], nil
+	case "enum":
+		rows, err := m.strs(ctx, Postgres, r.DB, "SELECT e.enumlabel FROM pg_enum e JOIN pg_type t ON t.oid = e.enumtypid JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = $1 AND t.typname = $2 ORDER BY e.enumsortorder", r.Schema, r.Name)
+		if err != nil {
+			return "", err
+		}
+		l := make([]string, len(rows))
+		for i, v := range rows {
+			l[i] = "\n  " + Literal(Postgres, v[0])
+		}
+		return "CREATE TYPE " + r.sql(Postgres) + " AS ENUM (" + strings.Join(l, ",") + "\n);", nil
 	case "sequence":
 		rows, err := m.strs(ctx, Postgres, r.DB, `SELECT data_type::text, start_value, min_value, max_value, increment_by, cycle, cache_size, COALESCE(last_value::text, 'ещё не использовалась') FROM pg_sequences WHERE schemaname = $1 AND sequencename = $2`, r.Schema, r.Name)
 		if err != nil {

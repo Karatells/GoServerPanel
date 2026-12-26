@@ -21,6 +21,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgconn/ctxwatch"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -34,20 +35,28 @@ const (
 
 // Manager держит подключения к местным серверам. Подключается при первом запросе.
 type Manager struct {
-	MySQLSocket string
-	MySQLConf   string // файл с [client]: логин и пароль root, если вход по сокету отключён
-	PGSocketDir string
-	PGUser      string // роль и системный пользователь; они совпадают при входе peer
-	PGOSUser    string // если отличается от PGUser (проверки)
+	MySQLSocket  string
+	MySQLConf    string // файл с [client]: логин и пароль root, если вход по сокету отключён
+	MySQLConfDir string // каталог настроек сервера; пусто — найти самой
+	PGSocketDir  string
+	PGUser       string  // роль и системный пользователь; они совпадают при входе peer
+	PGOSUser     string  // если отличается от PGUser (проверки)
+	Remote       *Remote // удалённый сервер; пусто — местные
 
 	mu   sync.Mutex
 	my   *sql.DB
 	kill *sql.DB
 	pg   map[string]*pgxpool.Pool
+
+	sessions map[string]*Session
+	closed   bool
 }
 
 // Installed сообщает, есть ли сокет сервера.
 func (m *Manager) Installed(engine string) bool {
+	if m.Remote != nil {
+		return m.Remote.Engine == engine
+	}
 	if engine == MySQL {
 		_, err := os.Stat(m.mysqlConfig().Addr)
 		return err == nil
@@ -57,6 +66,7 @@ func (m *Manager) Installed(engine string) bool {
 }
 
 func (m *Manager) Close() {
+	m.closeSessions()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.my != nil {
@@ -72,6 +82,7 @@ func (m *Manager) Close() {
 
 // Release закрывает подключения к базе: иначе PostgreSQL не даст её удалить.
 func (m *Manager) Release(engine, db string) {
+	m.dropSessions(engine, db)
 	if engine != Postgres {
 		return
 	}
@@ -93,8 +104,12 @@ func (m *Manager) mysqlConfig() *mysql.Config {
 	c.InterpolateParams = true // текстовый протокол: значения приходят так, как их печатает сервер
 	c.ClientFoundRows = true
 	_ = c.Apply(mysql.Charset("utf8mb4", ""))
-	// Подключения только читают. В строгом режиме MySQL 8 не позволяет даже искать по дате 0000-00-00.
+	// Для чтения. В строгом режиме MySQL 8 не позволяет даже искать по дате 0000-00-00. Запись включает строгий режим сама.
 	c.Params = map[string]string{"sql_mode": "''"}
+	if m.Remote != nil {
+		m.Remote.mysql(c)
+		return c
+	}
 	for k, v := range readClientConf(m.MySQLConf) {
 		switch k {
 		case "user":
@@ -139,6 +154,13 @@ func readClientConf(path string) map[string]string {
 	return out
 }
 
+func (m *Manager) checkRemote() error {
+	if m.Remote != nil {
+		return errors.New("у удалённого сервера это делается на нём самом: панель не видит его файлов и служб")
+	}
+	return nil
+}
+
 func (m *Manager) mysqlPool() (*sql.DB, *sql.DB, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -158,6 +180,11 @@ func (m *Manager) mysqlPool() (*sql.DB, *sql.DB, error) {
 }
 
 func (m *Manager) queryMySQL(ctx context.Context, q string, args []any, each func([][]byte) error) error {
+	return m.streamMySQL(ctx, "", q, args, nil, each)
+}
+
+// streamMySQL: head, если задан, получает столбцы ответа до первой строки; db становится текущей базой.
+func (m *Manager) streamMySQL(ctx context.Context, use, q string, args []any, head func([]*Column) error, each func([][]byte) error) error {
 	db, kill, err := m.mysqlPool()
 	if err != nil {
 		return err
@@ -172,12 +199,13 @@ func (m *Manager) queryMySQL(ctx context.Context, q string, args []any, each fun
 		return err
 	}
 	// Драйвер при отмене только рвёт связь, и сервер продолжает считать. Останавливаем сам запрос.
-	stop := context.AfterFunc(ctx, func() {
-		kctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, _ = kill.ExecContext(kctx, "KILL "+strconv.FormatInt(id, 10))
-	})
+	stop := context.AfterFunc(ctx, func() { killMySQL(kill, id) })
 	defer stop()
+	if use != "" {
+		if _, err := c.ExecContext(ctx, "USE "+Quote(MySQL, use)); err != nil {
+			return err
+		}
+	}
 	tx, err := c.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
@@ -191,6 +219,15 @@ func (m *Manager) queryMySQL(ctx context.Context, q string, args []any, each fun
 	cols, err := rows.Columns()
 	if err != nil {
 		return err
+	}
+	if head != nil {
+		ct, err := rows.ColumnTypes()
+		if err != nil {
+			return err
+		}
+		if err := head(myFields(ct)); err != nil {
+			return err
+		}
 	}
 	raw, ptr, vals := make([]sql.RawBytes, len(cols)), make([]any, len(cols)), make([][]byte, len(cols))
 	for i := range raw {
@@ -236,21 +273,21 @@ func (m *Manager) pgSocket() (path string, port uint16, err error) {
 	return filepath.Join(m.PGSocketDir, ".s.PGSQL."+strconv.Itoa(ports[0])), uint16(ports[0]), nil
 }
 
-func (m *Manager) pgPool(db string) (*pgxpool.Pool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if p := m.pg[db]; p != nil {
-		return p, nil
-	}
-	sock, port, err := m.pgSocket()
-	if err != nil {
-		return nil, err
+func (m *Manager) pgConfig(db string) (*pgxpool.Config, error) {
+	var sock string
+	var port uint16
+	var err error
+	if m.Remote == nil {
+		if sock, port, err = m.pgSocket(); err != nil {
+			return nil, err
+		}
 	}
 	// Строка фиксированная: имя базы подставляется в поле, а не в неё. Окружение и ~/.pgpass не влияют.
-	cfg, err := pgxpool.ParseConfig("host=" + m.PGSocketDir + " sslmode=disable user=" + m.PGUser + " dbname=postgres")
+	cfg, err := pgxpool.ParseConfig("host=/ sslmode=disable user=postgres dbname=postgres")
 	if err != nil {
 		return nil, err
 	}
+	cfg.ConnConfig.Host, cfg.ConnConfig.User = m.PGSocketDir, m.PGUser
 	cfg.ConnConfig.Database, cfg.ConnConfig.Port, cfg.ConnConfig.Password = db, port, ""
 	cfg.ConnConfig.ConnectTimeout = 5 * time.Second
 	cfg.ConnConfig.RuntimeParams = map[string]string{"application_name": "GoServerPanel", "client_encoding": "UTF8", "bytea_output": "hex", "DateStyle": "ISO", "IntervalStyle": "postgres", "extra_float_digits": "1"}
@@ -259,9 +296,31 @@ func (m *Manager) pgPool(db string) (*pgxpool.Pool, error) {
 		osUser = m.PGUser
 	}
 	cfg.ConnConfig.DialFunc = func(ctx context.Context, _, _ string) (net.Conn, error) { return dialAs(ctx, osUser, sock) }
+	if r := m.Remote; r != nil {
+		c := cfg.ConnConfig
+		c.Host, c.Port, c.User, c.Password, c.TLSConfig, c.ConnectTimeout = r.Host, uint16(r.Port), r.User, r.Pass, r.tls(), 15*time.Second
+		if db == "postgres" && r.DB != "" {
+			c.Database = r.DB
+		}
+		c.LookupFunc = func(_ context.Context, h string) ([]string, error) { return []string{h}, nil } // имя разбирает dial, а за SSH — дальний сервер
+		c.DialFunc = func(ctx context.Context, _, _ string) (net.Conn, error) { return r.dial(ctx) }
+	}
 	// отмена останавливает запрос на сервере, а не только ожидание ответа
 	cfg.ConnConfig.BuildContextWatcherHandler = func(c *pgconn.PgConn) ctxwatch.Handler {
 		return &pgconn.CancelRequestContextWatcherHandler{Conn: c, CancelRequestDelay: 0, DeadlineDelay: 5 * time.Second}
+	}
+	return cfg, nil
+}
+
+func (m *Manager) pgPool(db string) (*pgxpool.Pool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if p := m.pg[db]; p != nil {
+		return p, nil
+	}
+	cfg, err := m.pgConfig(db)
+	if err != nil {
+		return nil, err
 	}
 	cfg.MaxConns, cfg.MinConns, cfg.MaxConnIdleTime, cfg.HealthCheckPeriod = poolSize, 0, poolIdle, poolIdle/2
 	p, err := pgxpool.NewWithConfig(context.Background(), cfg)
@@ -276,6 +335,10 @@ func (m *Manager) pgPool(db string) (*pgxpool.Pool, error) {
 }
 
 func (m *Manager) queryPG(ctx context.Context, db, q string, args []any, each func([][]byte) error) error {
+	return m.streamPG(ctx, db, q, args, nil, each)
+}
+
+func (m *Manager) streamPG(ctx context.Context, db, q string, args []any, head func([]*Column) error, each func([][]byte) error) error {
 	if db == "" {
 		db = "postgres"
 	}
@@ -297,17 +360,18 @@ func (m *Manager) queryPG(ctx context.Context, db, q string, args []any, each fu
 		defer cancel()
 		_, _ = c.Exec(rctx, "ROLLBACK").ReadAll()
 	}()
-	vals := make([][]byte, len(args))
-	for i, a := range args {
-		switch v := a.(type) {
-		case nil:
-		case []byte:
-			vals[i] = []byte(`\x` + hex.EncodeToString(v))
-		default:
-			vals[i] = []byte(fmt.Sprint(v))
+	rr := c.ExecParams(ctx, q, pgArgs(args), nil, nil, nil)
+	if head != nil {
+		s := &Session{m: m, db: db, types: map[uint32]*Column{}} // только ради расшифровки типов
+		var fs []pgproto3.FieldDescription
+		for _, f := range rr.FieldDescriptions() {
+			fs = append(fs, pgproto3.FieldDescription{Name: []byte(f.Name), DataTypeOID: f.DataTypeOID})
+		}
+		if err := head(s.pgFields(fs)); err != nil {
+			_, _ = rr.Close()
+			return err
 		}
 	}
-	rr := c.ExecParams(ctx, q, vals, nil, nil, nil)
 	for rr.NextRow() {
 		if err := each(rr.Values()); err != nil {
 			_, _ = rr.Close()
@@ -318,15 +382,121 @@ func (m *Manager) queryPG(ctx context.Context, db, q string, args []any, each fu
 	return ctxErr(ctx, err)
 }
 
+func pgArgs(args []any) [][]byte {
+	vals := make([][]byte, len(args))
+	for i, a := range args {
+		switch v := a.(type) {
+		case nil:
+		case []byte:
+			vals[i] = []byte(`\x` + hex.EncodeToString(v))
+		default:
+			vals[i] = []byte(fmt.Sprint(v))
+		}
+	}
+	return vals
+}
+
+// ---------- запись ----------
+
+// execFn выполняет команду внутри транзакции и возвращает число найденных строк.
+type execFn func(q string, args []any) (int64, error)
+
+// Без NO_ZERO_DATE: даты 0000-00-00 встречаются в старых базах, и строку с ними должно быть можно править.
+const writeMode = "STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION,NO_AUTO_VALUE_ON_ZERO"
+
+// write выполняет fn одной транзакцией: ошибка в fn откатывает всё.
+func (m *Manager) write(ctx context.Context, engine, db string, fn func(execFn) error) error {
+	if engine == Postgres {
+		return m.writePG(ctx, db, fn)
+	}
+	pool, kill, err := m.mysqlPool()
+	if err != nil {
+		return err
+	}
+	c, err := pool.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	var id int64
+	if err := c.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&id); err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() { killMySQL(kill, id) })
+	defer stop()
+	if _, err := c.ExecContext(ctx, "SET SESSION sql_mode='"+writeMode+"'"); err != nil {
+		return err
+	}
+	defer func() { _, _ = c.ExecContext(context.WithoutCancel(ctx), "SET SESSION sql_mode=''") }()
+	tx, err := c.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	err = fn(func(q string, args []any) (int64, error) {
+		r, err := tx.ExecContext(ctx, q, args...)
+		if err != nil {
+			return 0, ctxErr(ctx, err)
+		}
+		return r.RowsAffected()
+	})
+	if err != nil {
+		return err
+	}
+	return ctxErr(ctx, tx.Commit())
+}
+
+func killMySQL(kill *sql.DB, id int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = kill.ExecContext(ctx, "KILL "+strconv.FormatInt(id, 10))
+}
+
+func (m *Manager) writePG(ctx context.Context, db string, fn func(execFn) error) error {
+	p, err := m.pgPool(db)
+	if err != nil {
+		return err
+	}
+	pc, err := p.Acquire(ctx)
+	if err != nil {
+		return ctxErr(ctx, err)
+	}
+	defer pc.Release()
+	c := pc.Conn().PgConn()
+	if _, err := c.Exec(ctx, "BEGIN").ReadAll(); err != nil {
+		return ctxErr(ctx, err)
+	}
+	done := false
+	defer func() {
+		if !done {
+			rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _ = c.Exec(rctx, "ROLLBACK").ReadAll()
+		}
+	}()
+	err = fn(func(q string, args []any) (int64, error) {
+		r := c.ExecParams(ctx, q, pgArgs(args), nil, nil, nil).Read()
+		return r.CommandTag.RowsAffected(), ctxErr(ctx, r.Err)
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := c.Exec(ctx, "COMMIT").ReadAll(); err != nil { // отложенные ограничения проверяются здесь
+		return ctxErr(ctx, err)
+	}
+	done = true
+	return nil
+}
+
 // ---------- общее ----------
 
 // query выполняет читающий запрос. Срезы в each действительны только до возврата.
 func (m *Manager) query(ctx context.Context, engine, db, q string, args []any, each func([][]byte) error) error {
 	switch engine {
 	case MySQL:
-		return m.queryMySQL(ctx, q, args, each)
+		return m.Remote.sshErr(m.queryMySQL(ctx, q, args, each))
 	case Postgres:
-		return m.queryPG(ctx, db, q, args, each)
+		return m.Remote.sshErr(m.queryPG(ctx, db, q, args, each))
 	}
 	return fmt.Errorf("неизвестная СУБД %q", engine)
 }
@@ -357,6 +527,9 @@ func ErrText(err error) string {
 	case errors.As(err, &my):
 		switch my.Number {
 		case 1045, 1698:
+			if !strings.Contains(my.Message, "'root'@'localhost'") {
+				return "сервер баз не пустил панель: " + my.Message
+			}
 			return "сервер баз не пустил панель: root не может войти через сокет. Укажите логин и пароль в /root/.my.cnf"
 		case 1049:
 			return "такой базы нет"
@@ -384,4 +557,27 @@ func ErrText(err error) string {
 		return "сервер баз не отвечает: " + op.Err.Error()
 	}
 	return err.Error()
+}
+
+func myErr(err error) uint16 {
+	var e *mysql.MySQLError
+	if errors.As(err, &e) {
+		return e.Number
+	}
+	return 0
+}
+
+// Drop забывает подключения: после перезапуска сервера они мертвы.
+func (m *Manager) Drop() {
+	m.mu.Lock()
+	my, kill, pg := m.my, m.kill, m.pg
+	m.my, m.kill, m.pg = nil, nil, nil
+	m.mu.Unlock()
+	if my != nil {
+		_ = my.Close()
+		_ = kill.Close()
+	}
+	for _, p := range pg {
+		go p.Close()
+	}
 }

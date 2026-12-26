@@ -98,6 +98,8 @@ func main() {
 	app.Nginx.Resume() // неподтверждённое изменение nginx должно откатиться и после перезапуска
 	go app.MaintainCRL(context.Background())
 	go app.MaintainFiles(ctx)
+	go app.DBX.Maintain(ctx)
+	go app.MaintainDB(ctx)
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,
@@ -111,6 +113,8 @@ func main() {
 		sc, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(sc)
+		app.DBX.Close()
+		app.CloseConns()
 	}()
 	if cfg.DryRun {
 		log.Printf("ВНИМАНИЕ: режим dry_run — изменяющие команды не выполняются")

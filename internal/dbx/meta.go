@@ -38,18 +38,22 @@ type Column struct {
 	Default   *string  `json:"default"` // выражение SQL
 	Auto      bool     `json:"auto,omitempty"`
 	Generated string   `json:"generated,omitempty"`
+	Stored    bool     `json:"stored,omitempty"` // вычисляемый столбец хранится, а не считается при чтении
 	Extra     string   `json:"extra,omitempty"`
+	Check     string   `json:"check,omitempty"` // проверка внутри столбца, только MariaDB
 	Collation string   `json:"collation,omitempty"`
 	Comment   string   `json:"comment,omitempty"`
 	Values    []string `json:"values,omitempty"` // ENUM и SET
 	base      string
-	long      bool // значение может быть длинным, читаем начало
+	exotic    string // свойство, которое панель не умеет переносить при изменении столбца
+	long      bool   // значение может быть длинным, читаем начало
 }
 
 type IndexCol struct {
 	Name string `json:"name"` // столбец или выражение
 	Expr bool   `json:"expr,omitempty"`
 	Desc bool   `json:"desc,omitempty"`
+	Ops  string `json:"ops,omitempty"` // класс операторов PostgreSQL; только при создании
 	Len  int64  `json:"len,omitempty"`
 }
 
@@ -174,6 +178,34 @@ func (m *Manager) Definition(ctx context.Context, engine, typ, id string, r Ref)
 	return m.pgDefinition(ctx, typ, id, r)
 }
 
+// TableCols — имена столбцов таблицы для подсказок.
+type TableCols struct {
+	Schema string   `json:"s,omitempty"`
+	Table  string   `json:"t"`
+	Cols   []string `json:"c"`
+}
+
+// Names возвращает столбцы всех таблиц базы, но не более 50 000.
+func (m *Manager) Names(ctx context.Context, engine, db string) ([]TableCols, error) {
+	q, args := "SELECT '', TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME, ORDINAL_POSITION LIMIT 50000", []any{db}
+	if engine == Postgres {
+		q, args = `SELECT n.nspname, c.relname, a.attname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+WHERE c.relkind IN ('r','v','m','f','p') AND `+pgUserNS+` ORDER BY 1, 2, a.attnum LIMIT 50000`, nil
+	}
+	out := []TableCols{}
+	err := m.query(ctx, engine, db, q, args, func(v [][]byte) error {
+		s, t := string(v[0]), string(v[1])
+		if n := len(out); n == 0 || out[n-1].Table != t || out[n-1].Schema != s {
+			out = append(out, TableCols{Schema: s, Table: t})
+		}
+		x := &out[len(out)-1]
+		x.Cols = append(x.Cols, string(v[2]))
+		return nil
+	})
+	return out, err
+}
+
 // base — столбцы и ключ: минимум, нужный для чтения строк.
 func (m *Manager) base(ctx context.Context, engine string, r Ref) (cols []*Column, key []string, err error) {
 	if err := m.checkEngine(engine); err != nil {
@@ -244,4 +276,103 @@ func strOr(s, d string) string {
 		return d
 	}
 	return s
+}
+
+// Choices — из чего выбирать при создании таблиц и настройке базы.
+type Choices struct {
+	Engines    []string    `json:"engines,omitempty"`
+	Collations []string    `json:"collations,omitempty"`
+	Roles      []string    `json:"roles,omitempty"`
+	Extensions []Extension `json:"extensions,omitempty"`
+}
+
+type Extension struct {
+	Name      string `json:"name"`
+	Version   string `json:"version"`   // доступная
+	Installed string `json:"installed"` // пусто — не подключено
+	Comment   string `json:"comment"`
+}
+
+func (m *Manager) Choices(ctx context.Context, engine, db string) (*Choices, error) {
+	if err := m.checkEngine(engine); err != nil {
+		return nil, err
+	}
+	c := &Choices{}
+	col := func(dst *[]string, q string) error {
+		rows, err := m.strs(ctx, engine, db, q)
+		for _, r := range rows {
+			*dst = append(*dst, r[0])
+		}
+		return err
+	}
+	if engine == MySQL {
+		if err := col(&c.Engines, "SELECT ENGINE FROM information_schema.ENGINES WHERE SUPPORT IN ('YES','DEFAULT') AND ENGINE NOT IN ('PERFORMANCE_SCHEMA','SEQUENCE','BLACKHOLE','FEDERATED','ndbcluster','ndbinfo') ORDER BY SUPPORT = 'DEFAULT' DESC, ENGINE"); err != nil {
+			return nil, err
+		}
+		// в новых MariaDB часть сопоставлений указана без кодировки: их полное имя — в соседней таблице
+		q := "SELECT COLLATION_NAME FROM information_schema.COLLATIONS WHERE CHARACTER_SET_NAME IS NOT NULL ORDER BY CHARACTER_SET_NAME <> 'utf8mb4', COLLATION_NAME"
+		if maria, err := m.isMaria(ctx); err != nil {
+			return nil, err
+		} else if maria {
+			if rows, err := m.strs(ctx, engine, "", "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'COLLATION_CHARACTER_SET_APPLICABILITY' AND COLUMN_NAME = 'FULL_COLLATION_NAME'"); err == nil && len(rows) > 0 && rows[0][0] == "1" {
+				q = "SELECT FULL_COLLATION_NAME FROM information_schema.COLLATION_CHARACTER_SET_APPLICABILITY ORDER BY CHARACTER_SET_NAME <> 'utf8mb4', FULL_COLLATION_NAME"
+			}
+		}
+		return c, col(&c.Collations, q)
+	}
+	if err := col(&c.Roles, "SELECT rolname FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%' ORDER BY rolname"); err != nil {
+		return nil, err
+	}
+	if err := col(&c.Collations, "SELECT DISTINCT collname FROM pg_collation WHERE collnamespace = 'pg_catalog'::regnamespace AND collencoding IN (-1, (SELECT encoding FROM pg_database WHERE datname = current_database())) AND collname <> 'default' ORDER BY 1 LIMIT 1000"); err != nil {
+		return nil, err
+	}
+	rows, err := m.strs(ctx, engine, db, "SELECT name, COALESCE(default_version, ''), COALESCE(installed_version, ''), COALESCE(comment, '') FROM pg_available_extensions ORDER BY name")
+	for _, r := range rows {
+		c.Extensions = append(c.Extensions, Extension{r[0], r[1], r[2], r[3]})
+	}
+	return c, err
+}
+
+// Arg — параметр процедуры или функции.
+type Arg struct {
+	Name string `json:"name"`
+	Mode string `json:"mode"` // IN, OUT, INOUT, VARIADIC
+	Type string `json:"type"`
+}
+
+func (m *Manager) Args(ctx context.Context, engine, typ, id string, r Ref) ([]Arg, error) {
+	if err := m.checkEngine(engine); err != nil {
+		return nil, err
+	}
+	q, args := "SELECT COALESCE(PARAMETER_NAME, ''), COALESCE(PARAMETER_MODE, 'IN'), DTD_IDENTIFIER FROM information_schema.PARAMETERS WHERE SPECIFIC_SCHEMA = ? AND SPECIFIC_NAME = ? AND ROUTINE_TYPE = ? AND ORDINAL_POSITION > 0 ORDER BY ORDINAL_POSITION", []any{r.DB, r.Name, strings.ToUpper(typ)}
+	if engine == Postgres {
+		q, args = `SELECT COALESCE(p.proargnames[a.i], ''), CASE p.proargmodes[a.i] WHEN 'o' THEN 'OUT' WHEN 'b' THEN 'INOUT' WHEN 'v' THEN 'VARIADIC' ELSE 'IN' END, format_type(a.t, NULL)
+FROM pg_proc p, unnest(COALESCE(p.proallargtypes, p.proargtypes::oid[])) WITH ORDINALITY a(t, i)
+WHERE p.oid = $1::oid AND COALESCE(p.proargmodes[a.i], 'i') <> 't' ORDER BY a.i`, []any{id}
+	}
+	rows, err := m.strs(ctx, engine, r.DB, q, args...)
+	out := []Arg{}
+	for _, v := range rows {
+		out = append(out, Arg{v[0], v[1], v[2]})
+	}
+	return out, err
+}
+
+// RenamePG переименовывает базу. force отключает от неё остальных.
+func (m *Manager) RenamePG(ctx context.Context, db, to string, force bool) error {
+	if err := checkNew("база", to); err != nil {
+		return err
+	}
+	m.Release(Postgres, db)
+	pool, err := m.pgPool("postgres")
+	if err != nil {
+		return err
+	}
+	if force {
+		if _, err := pool.Exec(ctx, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()", db); err != nil {
+			return err
+		}
+	}
+	_, err = pool.Exec(ctx, "ALTER DATABASE "+Quote(Postgres, db)+" RENAME TO "+Quote(Postgres, to))
+	return err
 }
