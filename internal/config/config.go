@@ -27,6 +27,7 @@ type Config struct {
 	PHPEtcDir       string
 	PHPSocketDir    string
 	FilesRoots      []string
+	FilesMaxUpload  int64 // байт
 	Shell           string
 	SessionHours    int
 	TerminalEnabled bool
@@ -48,6 +49,7 @@ func Default() Config {
 		PHPEtcDir:       "/etc/php",
 		PHPSocketDir:    "/run/php",
 		FilesRoots:      []string{"/var/www", "/etc/nginx"},
+		FilesMaxUpload:  4 << 30,
 		Shell:           "/bin/bash",
 		SessionHours:    12,
 		TerminalEnabled: true,
@@ -156,6 +158,13 @@ func Load(path string) (Config, error) {
 		if h, err := strconv.Atoi(v[0]); err == nil && h > 0 {
 			c.SessionHours = h
 		}
+	}
+	if v, ok := kv["files_max_upload_mb"]; ok && len(v) == 1 {
+		n, err := strconv.ParseInt(v[0], 10, 32)
+		if err != nil || n < 1 {
+			return c, fmt.Errorf("%s: files_max_upload_mb: ожидалось число мегабайт, а не %q", path, v[0])
+		}
+		c.FilesMaxUpload = n << 20
 	}
 	if v, ok := kv["allow_cidrs"]; ok {
 		c.AllowCIDRs = v

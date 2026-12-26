@@ -29,6 +29,8 @@ php_socket_dir: /run/php
 files_roots:
   - /var/www
   - /etc/nginx
+# Предел размера загружаемого файла, МБ
+files_max_upload_mb: 4096
 
 # Режим отладки: изменяющие команды (apt, systemctl, nginx, СУБД) не выполняются
 dry_run: false

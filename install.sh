@@ -10,7 +10,7 @@ set -Eeuo pipefail
 
 REPO="Karatells/GoServerPanel"
 BRANCH="main"
-GO_VERSION="1.24.7"
+GO_VERSION="1.25.3"
 BIN="/usr/local/bin/goserverpanel"
 CONF_DIR="/etc/goserverpanel"
 DATA_DIR="/var/lib/goserverpanel"
@@ -112,7 +112,7 @@ NEWBIN="$TMP/goserverpanel"
 ensure_go() {
   if command -v go >/dev/null; then
     local have; have="$(go env GOVERSION 2>/dev/null | sed 's/^go//')"
-    if [[ "$(printf '%s\n%s\n' "1.24" "$have" | sort -V | head -1)" == "1.24" ]]; then return; fi
+    if [[ "$(printf '%s\n%s\n' "1.25" "$have" | sort -V | head -1)" == "1.25" ]]; then return; fi
   fi
   info "Устанавливаю Go $GO_VERSION (для сборки)"
   curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${ARCH}.tar.gz" -o "$TMP/go.tgz"

@@ -78,7 +78,7 @@ function modal(title, body, buttons, wide) {
   const unfit = fitViewport(ov);
   new MutationObserver((_, o) => { if (!ov.isConnected) { unfit(); o.disconnect(); } }).observe(document.body, { childList: true });
   document.body.append(ov);
-  const first = ov.querySelector('input:not([type=checkbox]):not([type=file]), textarea, select');
+  const first = [...ov.querySelectorAll('input:not([type=checkbox]):not([type=file]), textarea, select')].find(e => e.offsetParent);
   if (first) first.focus(); else foot.lastElementChild.focus();
   return { close, el: ov };
 }
@@ -335,11 +335,11 @@ function fitViewport(ov) {
 }
 
 const isAdmin = () => ME.user.role === 'admin';
-const route = () => { const [page, sub] = (location.hash.slice(1) || 'dashboard').split('/'); return { page, sub }; };
+const route = () => { const raw = location.hash.slice(1) || 'dashboard', [page, sub] = raw.split('/'); return { page, sub, rest: raw.slice(page.length) }; };
 const goTo = hash => { if (location.hash === '#' + hash) renderShell(); else location.hash = hash; };
 
 function renderShell() {
-  const { page: cur, sub } = route();
+  const { page: cur, sub, rest } = route();
   const visible = NAV.filter(s => !s.admin || isAdmin()).map(s => ({ ...s, tabs: s.tabs.filter(t => !t[3] || isAdmin()) }));
   const section = visible.find(s => s.tabs.some(t => t[0] === cur)) || visible[0];
   const tab = section.tabs.find(t => t[0] === cur) || section.tabs[0];
@@ -363,9 +363,9 @@ function renderShell() {
     main,
     h('nav', { class: 'bottomnav' }, visible.filter(s => s.id !== 'settings').map(s => link(s, 'item'))));
   document.title = tab[1] + ' — GoServerPanel';
-  Promise.resolve(tab[2](main, sub)).catch(e => { main.replaceChildren(h('div', { class: 'err-box' }, e.message)); });
+  Promise.resolve(tab[2](main, sub, rest)).catch(e => { main.replaceChildren(h('div', { class: 'err-box' }, e.message)); });
 }
-window.addEventListener('hashchange', () => { if (ME) { document.querySelectorAll('.overlay:not(.pending)').forEach(e => e.remove()); renderShell(); } });
+window.addEventListener('hashchange', () => { if (ME) { document.querySelectorAll('.overlay:not(.pending)').forEach(e => e.remove()); if (route().page === 'files' && filesNav) filesNav(route().rest); else renderShell(); } });
 
 // Быстрый переход: страницы, сайты и частые действия
 async function openPalette() {
@@ -443,6 +443,7 @@ async function boot() {
   try { ME = await api('GET', '/me'); } catch (e) { return renderLogin(); }
   renderShell();
   checkPending();
+  if (isAdmin()) fmTasks.poll();
 }
 
 // ---------- Обновления панели ----------
@@ -582,6 +583,7 @@ async function pageSites(main) {
         isAdmin() ? h('button', { class: 'sm primary', onclick: () => siteForm(s, load) }, 'Изменить') : null,
         h('button', { class: 'sm', onclick: guard(() => siteConfig(s, load)) }, 'Конфиг'),
         isAdmin() ? h('button', { class: 'sm', onclick: () => siteLogs(s) }, 'Логи') : null,
+        isAdmin() && s.root ? h('a', { class: 'btn sm', href: '#' + fmHash(s.root) }, 'Файлы') : null,
         isAdmin() && !s.raw_config ? h('button', { class: 'sm', title: 'Новый сайт с такими же настройками', onclick: () => siteForm(siteTemplate(s), load) }, 'Клонировать') : null,
         isAdmin() && !s.raw_config ? h('button', { class: 'sm', title: 'Сохранить настройки в файл', onclick: () => exportSite(s) }, 'Экспорт') : null,
         isAdmin() ? h('button', { class: 'sm danger push', onclick: () => confirmSiteDelete(s) }, 'Удалить') : null))));
@@ -1596,53 +1598,6 @@ async function objectsTab(root) {
       field('Доверенные адреса', area(rip.from, '10.0.0.0/8', v => rip.from = v)), field('Заголовок', header), recursive.el),
     h('details', { class: 'section', 'data-title': 'Неизвестный домен', open: !!ca.action }, h('summary', {}, 'Неизвестный домен'), field('Что отвечать, если ни один сайт не подошёл', action), disable.el),
     h('div', { class: 'row gap-t' }, h('button', { onclick: send(true) }, 'Проверить'), h('button', { class: 'primary', onclick: send(false) }, 'Сохранить и применить')), res));
-}
-
-// ---------- Файлы ----------
-async function pageFiles(main) {
-  let path = '', allowed = [];
-  const body = h('div');
-  main.append(pageHead('Файлы'), body);
-  const join = (a, b) => (a.endsWith('/') ? a : a + '/') + b;
-  const parent = p => { const i = p.lastIndexOf('/'); return i <= 0 ? '/' : p.slice(0, i); };
-  // переход по пути: всё, что выше разрешённых каталогов, ведёт к их списку
-  const open = guard(p => load(p && allowed.some(a => p === a || p.startsWith(a.replace(/\/?$/, '/'))) ? p : ''));
-  const ask = (title, label, value, okLabel, fn) => { const n = h('input', { value }); modal(title, field(label, n), [{ label: 'Отмена' }, { label: okLabel, primary: true, onclick: async () => { await fn(n.value); load(); } }]); };
-  async function load(p) {
-    path = p ?? path;
-    const r = await api('GET', '/files?path=' + encodeURIComponent(path));
-    const roots = r.roots || [];
-    if (!path) allowed = roots.map(x => x.name);
-    const crumbs = h('div', { class: 'crumbs row' }, h('a', { onclick: () => load('') }, 'Каталоги'),
-      path.split('/').filter(Boolean).map((seg, i, arr) => [h('span', { class: 'muted' }, '/'), h('a', { onclick: () => open('/' + arr.slice(0, i + 1).join('/')) }, seg)]));
-    const inputFile = h('input', { type: 'file', multiple: true, style: 'display:none', onchange: guard(async e => { const fd = new FormData(); for (const f of e.target.files) fd.append('file', f); const rr = await fetch('/api/files/upload?dir=' + encodeURIComponent(path), { method: 'POST', headers: { 'X-Requested-With': 'gsp' }, body: fd }); const j = await rr.json(); if (!rr.ok) throw new Error(j.error); toast('Загружено файлов: ' + j.files); load(); }) });
-    const tools = path ? h('div', { class: 'row' },
-      h('button', { class: 'sm', onclick: () => ask('Новый каталог', 'Имя', '', 'Создать', v => api('POST', '/files/mkdir', { path: join(path, v) })) }, '+ Каталог'),
-      h('button', { class: 'sm', onclick: () => ask('Новый файл', 'Имя', '', 'Создать', v => api('PUT', '/files/write', { path: join(path, v), content: '' })) }, '+ Файл'),
-      h('button', { class: 'sm primary', onclick: () => inputFile.click() }, '⇧ Загрузить'), inputFile) : null;
-    const rows = path ? [h('tr', {}, h('td', { colspan: 4 }, h('a', { class: 'link', onclick: () => open(allowed.includes(path) ? '' : parent(path)) }, '↑ ..')))] : [];
-    const entries = path ? r.entries : roots.map(x => ({ name: x.name, is_dir: true, abs: true }));
-    entries.forEach(e => {
-      const full = e.abs ? e.name : join(path, e.name);
-      rows.push(h('tr', { 'data-name': e.name },
-        h('td', {}, h('a', { class: 'link', onclick: () => e.is_dir ? load(full) : edit(full) }, (e.is_dir ? '📁 ' : '📄 ') + e.name)),
-        h('td', { class: 'muted small' }, e.is_dir ? '' : fmtBytes(e.size)), h('td', { class: 'muted small mono' }, e.mode || ''),
-        e.abs ? h('td') : actionsCell(
-          e.is_dir ? null : h('a', { class: 'btn sm', href: '/api/files/download?path=' + encodeURIComponent(full) }, 'Скачать'),
-          h('button', { class: 'sm', onclick: () => ask('Переименовать', 'Новое имя', e.name, 'OK', v => api('POST', '/files/rename', { from: full, to: join(path, v) })) }, 'Переименовать'),
-          h('button', { class: 'sm danger', onclick: () => confirmBox('Удалить ' + full + '?', async () => { await api('DELETE', '/files?path=' + encodeURIComponent(full)); load(); }) }, 'Удалить'))));
-    });
-    body.replaceChildren(h('div', { class: 'card' }, h('div', { class: 'row sp gap-b' }, crumbs, tools), table(null, rows, 'Каталог пуст')));
-  }
-  async function edit(full) {
-    let content;
-    try { content = (await api('GET', '/files/read?path=' + encodeURIComponent(full))).content; } catch (e) { return toast(e.message, true); }
-    const ta = h('textarea', { spellcheck: 'false', class: 'tall' }); ta.value = content;
-    const save = async () => { await api('PUT', '/files/write', { path: full, content: ta.value }); toast('Сохранено'); return false; };
-    ta.addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && e.code === 'KeyS') { e.preventDefault(); guard(save)(); } });
-    modal(full, ta, [{ label: 'Закрыть' }, { label: 'Сохранить', primary: true, sticky: true, onclick: save }], true);
-  }
-  await load('');
 }
 
 // ---------- Настройки ----------

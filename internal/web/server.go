@@ -53,6 +53,7 @@ type App struct {
 	attempts  map[string]*attempt
 	termToken map[string]termGrant
 	elevated  map[string]time.Time // подтверждения паролем для опасных действий
+	bundles   map[string]bundle    // одноразовые ссылки на скачивание архивом
 }
 
 type attempt struct {
@@ -98,6 +99,9 @@ func New(cfg *config.Config, st *store.Store, ui fs.FS) (*App, error) {
 		a.cidrs = append(a.cidrs, n)
 	}
 	a.Nginx.OnRevert = a.undo
+	a.Files.TrashDir = filepath.Join(cfg.DataDir, "trash")
+	a.Files.UploadDir = filepath.Join(cfg.DataDir, "uploads")
+	a.Files.MaxUpload = cfg.FilesMaxUpload
 	return a, nil
 }
 
@@ -122,9 +126,11 @@ func fail(w http.ResponseWriter, code int, msg string) {
 }
 
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	dec := json.NewDecoder(r.Body)
-	if err := dec.Decode(v); err != nil && !errors.Is(err, io.EOF) {
+	return decodeBody(w, http.MaxBytesReader(w, r.Body, 1<<20), v)
+}
+
+func decodeBody(w http.ResponseWriter, body io.Reader, v any) bool {
+	if err := json.NewDecoder(body).Decode(v); err != nil && !errors.Is(err, io.EOF) {
 		fail(w, 400, "некорректный JSON: "+err.Error())
 		return false
 	}
@@ -161,6 +167,9 @@ func (a *App) secure(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if rec := recover(); rec != nil {
+				if rec == http.ErrAbortHandler {
+					panic(rec) // ответ уже начат: соединение нужно оборвать, а не завершить как удачное
+				}
 				log.Printf("panic: %v", rec)
 				fail(w, 500, "внутренняя ошибка")
 			}
@@ -449,13 +458,27 @@ func (a *App) Handler() http.Handler {
 	r("GET /api/terminal/ws", lvlAdmin, a.handleTerminalWS)
 
 	r("GET /api/files", lvlAdmin, a.handleFilesList)
+	r("GET /api/files/stat", lvlAdmin, a.handleFilesStat)
 	r("GET /api/files/read", lvlAdmin, a.handleFilesRead)
 	r("PUT /api/files/write", lvlAdmin, a.handleFilesWrite)
-	r("POST /api/files/mkdir", lvlAdmin, a.handleFilesMkdir)
+	r("POST /api/files/create", lvlAdmin, a.handleFilesCreate)
 	r("POST /api/files/rename", lvlAdmin, a.handleFilesRename)
-	r("DELETE /api/files", lvlAdmin, a.handleFilesDelete)
-	r("POST /api/files/upload", lvlAdmin, a.handleFilesUpload)
+	r("POST /api/files/op", lvlAdmin, a.handleFilesOp)
+	r("GET /api/files/jobs", lvlAdmin, a.handleFilesJobs)
+	r("POST /api/files/jobs/{id}/cancel", lvlAdmin, a.handleFilesJobCancel)
+	r("POST /api/files/upload", lvlAdmin, a.handleUploadStart)
+	r("GET /api/files/upload/{id}", lvlAdmin, a.handleUploadState)
+	r("PUT /api/files/upload/{id}", lvlAdmin, a.handleUploadChunk)
+	r("POST /api/files/upload/{id}/finish", lvlAdmin, a.handleUploadFinish)
+	r("DELETE /api/files/upload/{id}", lvlAdmin, a.handleUploadCancel)
 	r("GET /api/files/download", lvlAdmin, a.handleFilesDownload)
+	r("POST /api/files/bundle", lvlAdmin, a.handleBundleCreate)
+	r("GET /api/files/bundle/{token}", lvlAdmin, a.handleBundleGet)
+	r("GET /api/files/trash", lvlAdmin, a.handleTrashList)
+	r("POST /api/files/trash/{id}/restore", lvlAdmin, a.handleTrashRestore)
+	r("DELETE /api/files/trash/{id}", lvlAdmin, a.handleTrashPurge)
+	r("DELETE /api/files/trash", lvlAdmin, a.handleTrashEmpty)
+	r("PUT /api/files/settings", lvlAdmin, a.handleFilesSettings)
 
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { fail(w, 404, "не найдено") })
 	mux.Handle("/", http.FileServer(http.FS(a.UI)))

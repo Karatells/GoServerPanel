@@ -88,6 +88,7 @@ func main() {
 	app.FixSitePerms() // чинит права каталогов сайтов, созданных старыми версиями
 	app.Nginx.Resume() // неподтверждённое изменение nginx должно откатиться и после перезапуска
 	go app.MaintainCRL(context.Background())
+	go app.MaintainFiles(ctx)
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,

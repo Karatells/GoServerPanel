@@ -333,6 +333,124 @@ func TestFilesAPI(t *testing.T) {
 	}
 }
 
+// waitFiles ждёт окончания файловой задачи и возвращает её состояние.
+func (e *env) waitFiles(c *http.Cookie, id string) map[string]any {
+	e.t.Helper()
+	for i := 0; i < 200; i++ {
+		_, v, _ := e.call("GET", "/api/jobs/"+id, nil, c, nil)
+		if v["status"] != "running" {
+			return v
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	e.t.Fatal("задача не закончилась")
+	return nil
+}
+
+func TestFilesOperations(t *testing.T) {
+	e := newEnv(t)
+	c := e.login("admin")
+	www := e.cfg.WWWRoot
+	post := func(path string, body any) (int, map[string]any) {
+		code, out, _ := e.call("POST", path, body, c, nil)
+		return code, out
+	}
+	for _, d := range []string{"a", "b"} {
+		if code, out := post("/api/files/create", map[string]any{"path": filepath.Join(www, d), "dir": true}); code != 200 {
+			t.Fatal(code, out)
+		}
+	}
+	f := filepath.Join(www, "a", "f.txt")
+	_, out, _ := e.call("PUT", "/api/files/write", map[string]string{"path": f, "content": "1"}, c, nil)
+	tag := out["etag"]
+	if code, _ := post("/api/files/create", map[string]any{"path": f}); code != 409 {
+		t.Errorf("создание поверх файла: %d", code)
+	}
+
+	copyOp := map[string]any{"action": "copy", "paths": []string{f}, "dest": filepath.Join(www, "b")}
+	_, out = post("/api/files/op", copyOp)
+	if v := e.waitFiles(c, out["job"].(string)); v["status"] != "done" {
+		t.Fatalf("%v", v)
+	}
+	code, out := post("/api/files/op", copyOp)
+	if list, _ := out["conflicts"].([]any); code != 409 || len(list) != 1 {
+		t.Fatalf("совпадение: %d %v", code, out)
+	}
+
+	// правка по устаревшему отпечатку
+	if err := os.WriteFile(f, []byte("чужая правка"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, _ := e.call("PUT", "/api/files/write", map[string]any{"path": f, "content": "2", "etag": tag}, c, nil); code != 409 || out["changed"] != true {
+		t.Errorf("конфликт правки: %d %v", code, out)
+	}
+
+	// корзина и её отключение
+	trashOp := map[string]any{"action": "trash", "paths": []string{f}}
+	_, out = post("/api/files/op", trashOp)
+	e.waitFiles(c, out["job"].(string))
+	_, out, _ = e.call("GET", "/api/files/trash", nil, c, nil)
+	items := out["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("корзина: %v", out)
+	}
+	id := items[0].(map[string]any)["id"].(string)
+	if code, out := post("/api/files/trash/"+id+"/restore", nil); code != 200 {
+		t.Fatal(code, out)
+	}
+	if code, _, _ := e.call("PUT", "/api/files/settings", map[string]any{"trash": false, "trash_days": 7}, c, nil); code != 200 {
+		t.Fatal(code)
+	}
+	if code, _ := post("/api/files/op", trashOp); code != 400 {
+		t.Errorf("корзина отключена, а удаление в неё принято: %d", code)
+	}
+	if code, _, _ := e.call("PUT", "/api/files/settings", map[string]any{"trash": true, "trash_days": 0}, c, nil); code != 400 {
+		t.Error("нулевой срок принят")
+	}
+
+	if code, out := post("/api/files/op", map[string]any{"action": "perms", "paths": []string{f}, "owner": "root"}); code != 403 || out["need_elevate"] != true {
+		t.Errorf("смена владельца на root без пароля: %d %v", code, out)
+	}
+
+	// скачивание архивом: ссылка одноразовая
+	_, out = post("/api/files/bundle", map[string]any{"paths": []string{filepath.Join(www, "b")}})
+	tok := out["token"].(string)
+	req, _ := http.NewRequest("GET", e.srv.URL+"/api/files/bundle/"+tok, nil)
+	req.AddCookie(c)
+	resp, err := e.cl.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !bytes.HasPrefix(raw, []byte("PK")) {
+		t.Errorf("архив: %d %d байт", resp.StatusCode, len(raw))
+	}
+	if code, _, _ := e.call("GET", "/api/files/bundle/"+tok, nil, c, nil); code != 404 {
+		t.Errorf("ссылка сработала повторно: %d", code)
+	}
+
+	// загрузка частями
+	_, out = post("/api/files/upload", map[string]any{"dir": www, "name": "up/x.bin", "size": 3})
+	up := "/api/files/upload/" + out["id"].(string)
+	req, _ = http.NewRequest("PUT", e.srv.URL+up+"?offset=0", strings.NewReader("abc"))
+	req.Header.Set("X-Requested-With", "gsp")
+	req.AddCookie(c)
+	if resp, err = e.cl.Do(req); err != nil || resp.StatusCode != 200 {
+		t.Fatal(err, resp)
+	}
+	resp.Body.Close()
+	if code, out := post(up+"/finish", nil); code != 200 {
+		t.Fatal(code, out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(www, "up", "x.bin")); string(b) != "abc" {
+		t.Errorf("загружено %q", b)
+	}
+	if code, _, _ := e.call("POST", "/api/files/op", copyOp, e.login("viewer"), nil); code != 403 {
+		t.Errorf("viewer: %d", code)
+	}
+}
+
 func TestSecurityHeadersAndUI(t *testing.T) {
 	e := newEnv(t)
 	resp, err := http.Get(e.srv.URL + "/")

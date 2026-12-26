@@ -179,6 +179,7 @@ type SiteUser struct {
 
 type Data struct {
 	Nginx     NginxGlobal `json:"nginx_global"`
+	Files     FilesPrefs  `json:"files"`
 	JWTSecret string      `json:"jwt_secret"`
 	Users     []User      `json:"users"`
 	SiteUsers []SiteUser  `json:"site_users"`
@@ -198,6 +199,7 @@ type userDisk struct {
 
 type diskData struct {
 	Nginx     NginxGlobal `json:"nginx_global"`
+	Files     FilesPrefs  `json:"files"`
 	JWTSecret string      `json:"jwt_secret"`
 	Users     []userDisk  `json:"users"`
 	SiteUsers []SiteUser  `json:"site_users"`
@@ -340,7 +342,7 @@ func Clip(v string, n int) string {
 }
 
 func toDisk(d Data) diskData {
-	dd := diskData{Nginx: d.Nginx, JWTSecret: d.JWTSecret, SiteUsers: d.SiteUsers, Sites: d.Sites, Certs: d.Certs, Audit: d.Audit, Revoked: d.Revoked}
+	dd := diskData{Nginx: d.Nginx, Files: d.Files, JWTSecret: d.JWTSecret, SiteUsers: d.SiteUsers, Sites: d.Sites, Certs: d.Certs, Audit: d.Audit, Revoked: d.Revoked}
 	for _, u := range d.Users {
 		dd.Users = append(dd.Users, userDisk{User: u, PassHash: u.PassHash, TOTPSecret: u.TOTPSecret})
 	}
@@ -348,7 +350,7 @@ func toDisk(d Data) diskData {
 }
 
 func fromDisk(dd diskData) Data {
-	d := Data{Nginx: dd.Nginx, JWTSecret: dd.JWTSecret, SiteUsers: dd.SiteUsers, Sites: dd.Sites, Certs: dd.Certs, Audit: dd.Audit, Revoked: dd.Revoked}
+	d := Data{Nginx: dd.Nginx, Files: dd.Files, JWTSecret: dd.JWTSecret, SiteUsers: dd.SiteUsers, Sites: dd.Sites, Certs: dd.Certs, Audit: dd.Audit, Revoked: dd.Revoked}
 	for _, u := range dd.Users {
 		u.User.PassHash, u.User.TOTPSecret = u.PassHash, u.TOTPSecret
 		d.Users = append(d.Users, u.User)
@@ -459,4 +461,18 @@ type Stream struct {
 type StaticRule struct {
 	Ext     string `json:"ext"` // jpg|png
 	Expires string `json:"expires"`
+}
+
+// FilesPrefs — настройки файлового менеджера. Нулевое значение: корзина включена, 30 дней.
+type FilesPrefs struct {
+	TrashOff  bool `json:"trash_off"`
+	TrashDays int  `json:"trash_days"`
+}
+
+// Days — срок хранения в корзине.
+func (f FilesPrefs) Days() int {
+	if f.TrashDays < 1 {
+		return 30
+	}
+	return f.TrashDays
 }

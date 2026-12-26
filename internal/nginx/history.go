@@ -98,6 +98,9 @@ func (m *Manager) readTree() (tree, error) {
 				}
 				return err
 			}
+			if d.IsDir() && d.Name() == ".gsp-trash" { // корзина файлового менеджера
+				return filepath.SkipDir
+			}
 			// резервные копии и закрытые ключи в историю не попадают
 			if d.IsDir() || strings.HasSuffix(path, ".gsp-bak") || strings.HasSuffix(path, ".key") || strings.HasSuffix(path, ".htpasswd") || strings.HasPrefix(d.Name(), ".gsp-tmp-") {
 				return nil

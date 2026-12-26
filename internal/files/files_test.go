@@ -1,10 +1,22 @@
 package files
 
 import (
+	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"goserverpanel/internal/jobs"
 )
+
+func del(m *Manager, p string) error {
+	op := Op{Action: "delete", Paths: []string{p}}
+	if _, err := m.Check(&op); err != nil {
+		return err
+	}
+	return m.Exec(context.Background(), op, func(jobs.Progress) {}, io.Discard)
+}
 
 func TestTraversalAndSymlinks(t *testing.T) {
 	base := t.TempDir()
@@ -18,10 +30,10 @@ func TestTraversalAndSymlinks(t *testing.T) {
 	}
 	m := New([]string{root})
 
-	if err := m.Write(filepath.Join(root, "a.txt"), "hello"); err != nil {
+	if _, err := m.Write(filepath.Join(root, "a.txt"), "hello", ""); err != nil {
 		t.Fatal(err)
 	}
-	if s, err := m.Read(filepath.Join(root, "a.txt")); err != nil || s != "hello" {
+	if s, _, err := m.Read(filepath.Join(root, "a.txt")); err != nil || s != "hello" {
 		t.Fatalf("read: %q %v", s, err)
 	}
 	for _, p := range []string{
@@ -31,17 +43,17 @@ func TestTraversalAndSymlinks(t *testing.T) {
 		"relative/path",
 		"/etc/passwd",
 	} {
-		if _, err := m.Read(p); err == nil {
+		if _, _, err := m.Read(p); err == nil {
 			t.Errorf("read %q must be denied", p)
 		}
-		if err := m.Write(p, "x"); err == nil {
+		if _, err := m.Write(p, "x", ""); err == nil {
 			t.Errorf("write %q must be denied", p)
 		}
 	}
-	if err := m.Delete(root); err == nil {
+	if err := del(m, root); err == nil {
 		t.Error("deleting the root must be denied")
 	}
-	if err := m.Upload(root, "../evil", nil); err == nil {
+	if _, _, err := m.StartUpload(root, "../evil", 1, ""); err == nil {
 		t.Error("upload with traversal name must be denied")
 	}
 }
@@ -61,13 +73,13 @@ func TestSymlinks(t *testing.T) {
 	if err := os.Symlink(filepath.Join(out, "new.txt"), dangling); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Write(dangling, "x"); err == nil {
+	if _, err := m.Write(dangling, "x", ""); err == nil {
 		t.Error("write through dangling symlink must fail")
 	}
 	if _, err := os.Stat(filepath.Join(out, "new.txt")); err == nil {
 		t.Error("file created outside of roots")
 	}
-	if err := m.Delete(dangling); err != nil {
+	if err := del(m, dangling); err != nil {
 		t.Errorf("delete dangling symlink: %v", err)
 	}
 
@@ -75,7 +87,7 @@ func TestSymlinks(t *testing.T) {
 	if err := os.Symlink(filepath.Join(root, "storage"), link); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Delete(link); err != nil {
+	if err := del(m, link); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(link); err == nil {
@@ -84,7 +96,7 @@ func TestSymlinks(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "storage")); err != nil {
 		t.Error("link target must survive")
 	}
-	if err := m.Delete(root); err == nil {
+	if err := del(m, root); err == nil {
 		t.Error("root must not be removable")
 	}
 }
