@@ -51,7 +51,7 @@ function setupMonaco(monaco) {
 
 // ---------- дерево каталогов ----------
 // files: показывать ли файлы. onOpen(path, isDir, entry)
-function fmTree({ roots, files, onOpen }) {
+function fmTree({ roots, name, files, onOpen }) {
   const el = h('div', { class: 'fm-tree', role: 'tree' }), nodes = new Map();
   let cur = '';
   const node = (path, name, dir, depth, entry) => {
@@ -80,7 +80,7 @@ function fmTree({ roots, files, onOpen }) {
     if (on) { try { await n.fill(); } catch (e) { n.open = false; n.arrow.classList.remove('open'); throw e; } } else n.kids.replaceChildren();
   };
   const mark = () => nodes.forEach((n, p) => n.row.classList.toggle('on', p === cur));
-  el.replaceChildren(...roots.flatMap(r => node(r, r, true, 0, { name: r, is_dir: true })));
+  el.replaceChildren(...roots.flatMap(r => node(r, name || r, true, 0, { name: r, is_dir: true })));
   return {
     el,
     async reveal(path) {
@@ -99,6 +99,7 @@ function fmTree({ roots, files, onOpen }) {
       const n = nodes.get(path), box = n && el.closest('.fm-nav, .ide-side'); // не scrollIntoView: он сдвинул бы и страницу
       if (box) { const a = n.row.getBoundingClientRect(), b = box.getBoundingClientRect(); if (a.top < b.top || a.bottom > b.bottom) box.scrollTop += a.top - b.top - b.height / 3; }
     },
+    async expand(path) { const n = nodes.get(path); if (n && !n.open) await toggle(n, true); },
     async refresh(path) { const n = nodes.get(path), box = el.closest('.fm-nav, .ide-side'), y = box && box.scrollTop; if (n && n.open) await n.fill().catch(() => { }); if (box) box.scrollTop = y; },
   };
 }
@@ -110,23 +111,29 @@ let ide = null;
 async function fmEdit(path, conf, line) {
   if (ide && ide.has(path)) return ide.show(path, line);
   const r = await api('GET', '/files/read?path=' + encodeURIComponent(path));
+  if (ide && ide.has(path)) return ide.show(path, line); // второй щелчок, пока файл читался
   if (!ide) ide = createIDE(conf);
   ide.add(path, r, line);
 }
+// fmEditFolder открывает папку: в дереве только она, файлы выбирают там же.
+function fmEditFolder(path, conf) { if (!ide) ide = createIDE(conf, path); }
+const fmCanFolder = () => ideDevice() !== 'phone';
 
-function createIDE(conf) {
+function createIDE(conf, folder) {
   const docs = [];
-  let cur = null, engine = ideEngine(), mono = null, ed = null, light = null, force = false, timer = 0;
+  let cur = null, engine = folder ? 'code' : ideEngine(), mono = null, ed = null, light = null, force = false, timer = 0;
   const tabs = h('div', { class: 'ide-tabs', role: 'tablist' }), host = h('div', { class: 'ide-host' }), msg = h('div', { class: 'ide-msg' }), foot = h('div', { class: 'ide-foot muted small' });
-  const tree = fmTree({ roots: conf.roots, files: true, onOpen: guard(async (p, dir, e) => {
+  const tree = fmTree({ roots: folder ? [folder] : conf.roots, name: folder && (fmBase(folder) || folder), files: true, onOpen: guard(async (p, dir, e) => {
     if (dir) return;
-    if (fmIsArchive(e) || fmMediaKind(e)) return toast('Этот файл открывается из списка файлов', true);
+    if (fmIsArchive(e)) return fmArchiveView(p, fmParent(p));
+    if (fmMediaKind(e)) return fmMedia([e], e, fmParent(p));
     await fmEdit(p, conf); if (innerWidth < 1100) root.classList.remove('side');
   }) });
+  const menuBtn = h('button', { class: 'iconbtn', 'aria-label': 'Действия', title: 'Действия', onclick: e => menu(e.currentTarget) }, icon('more', 18));
   const saveBtn = h('button', { class: 'primary sm', onclick: () => guard(save)() }, 'Сохранить');
-  const root = h('div', { class: 'ide' + (innerWidth >= 1100 ? ' side' : ''), role: 'dialog', 'aria-label': 'Редактор' },
+  const root = h('div', { class: 'ide' + (folder || innerWidth >= 1100 ? ' side' : ''), role: 'dialog', 'aria-label': 'Редактор' },
     h('div', { class: 'ide-top' }, h('button', { class: 'iconbtn', title: 'Дерево файлов', 'aria-label': 'Дерево файлов', onclick: () => root.classList.toggle('side') }, icon('folder', 18)), tabs, saveBtn,
-      h('button', { class: 'iconbtn', 'aria-label': 'Действия', title: 'Действия', onclick: e => menu(e.currentTarget) }, icon('more', 18)), h('button', { class: 'iconbtn', 'aria-label': 'Закрыть редактор', title: 'Закрыть редактор', onclick: () => history.back() }, '✕')),
+      menuBtn, h('button', { class: 'iconbtn', 'aria-label': 'Закрыть редактор', title: 'Закрыть редактор', onclick: () => history.back() }, '✕')),
     h('div', { class: 'ide-mid' }, h('div', { class: 'ide-side' }, tree.el), h('div', { class: 'ide-main' }, msg, host)), foot);
   document.body.append(root); document.body.classList.add('ide-open');
   const unfit = fitViewport(root);
@@ -145,6 +152,7 @@ function createIDE(conf) {
   function drawTabs() {
     tabs.replaceChildren(...docs.map(d => h('div', { class: 'ide-tab' + (d === cur ? ' on' : ''), title: d.path }, h('button', { role: 'tab', 'aria-selected': d === cur, onclick: () => show(d.path) }, (d.dirty ? '● ' : '') + d.name), h('button', { class: 'ide-x', 'aria-label': 'Закрыть ' + d.name, onclick: () => closeDoc(d) }, '✕'))));
     const on = tabs.querySelector('.on'); if (on) on.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+    saveBtn.disabled = menuBtn.disabled = !cur;
     if (cur) drawFoot();
   }
   function drawFoot(pos) {
@@ -190,6 +198,14 @@ function createIDE(conf) {
     }
     drawFoot();
     if (d.line) { jump(d.line); d.line = 0; }
+  }
+  // ни одного файла: дерево остаётся, можно открыть следующий
+  function empty() {
+    cur = null; light = null; if (ed) { ed.dispose(); ed = null; }
+    say(''); drawTabs(); foot.replaceChildren(h('span', { class: 'ellipsis mono' }, folder || ''));
+    host.replaceChildren(h('div', { class: 'ide-empty muted' }, icon('code', 40), h('p', {}, 'Нет открытых файлов. Выберите файл в дереве.'),
+      h('div', { class: 'row' }, h('button', { onclick: () => root.classList.add('side') }, 'Показать дерево'), h('button', { onclick: () => history.back() }, 'Закрыть редактор'))));
+    tree.reveal('');
   }
   // перед сменой вкладки или движка текст забирается в документ
   function stash() {
@@ -244,7 +260,7 @@ function createIDE(conf) {
       }
       done(d, t); toast('Сохранено: ' + d.name);
       await lint(d, t);
-    } finally { saveBtn.disabled = false; }
+    } finally { saveBtn.disabled = !cur; }
   }
   function done(d, t) { d.saved = t; d.dirty = text(d) !== t; if (!d.dirty) localStorage.removeItem(key(d)); drawTabs(); }
   // проверка после сохранения только сообщает: файл уже записан
@@ -289,10 +305,13 @@ function createIDE(conf) {
       { label: 'Концы строк LF (Linux)', on: d.eol === '\n', run: () => { d.eol = '\n'; d.saved = null; touch(); drawFoot(); } }, { label: 'Концы строк CRLF (Windows)', on: d.eol === '\r\n', disabled: !!d.nginx, run: () => { d.eol = '\r\n'; d.saved = null; touch(); drawFoot(); } }], fmUnder(el));
   }
   function forget(d) {
-    localStorage.removeItem(key(d)); if (d.model) d.model.dispose();
-    const i = docs.indexOf(d); docs.splice(i, 1);
-    if (!docs.length) return history.back();
-    if (d === cur) { cur = null; light = null; const n = docs[Math.min(i, docs.length - 1)]; show(n.path); } else drawTabs();
+    localStorage.removeItem(key(d));
+    const i = docs.indexOf(d); if (i < 0) return;
+    docs.splice(i, 1);
+    if (d === cur) { clearTimeout(timer); cur = null; light = null; if (ed) ed.setModel(null); } // до dispose: к закрытому файлу больше не обращаемся
+    if (d.model) d.model.dispose();
+    if (!docs.length) { empty(); if (ideDevice() === 'phone') history.back(); return; }
+    if (!cur) { const n = docs[Math.min(i, docs.length - 1)]; show(n.path); } else drawTabs();
   }
   function closeDoc(d) {
     if (!dirty(d)) return forget(d);
@@ -302,6 +321,7 @@ function createIDE(conf) {
     clearTimeout(timer); window.removeEventListener('popstate', back); window.removeEventListener('beforeunload', leave);
     for (const d of docs) if (d.model) d.model.dispose();
     if (ed) ed.dispose();
+    ed = cur = null; docs.length = 0;
     unfit(); root.remove(); document.body.classList.remove('ide-open'); ide = null; fmChanged();
   }
   const back = () => {
@@ -317,6 +337,7 @@ function createIDE(conf) {
   const leave = e => { if (docs.some(dirty)) e.preventDefault(); };
   window.addEventListener('popstate', back); window.addEventListener('beforeunload', leave);
   root.addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && e.code === 'KeyS') { e.preventDefault(); e.stopPropagation(); guard(save)(); } }, true);
+  if (folder) { empty(); guard(tree.expand)(folder); if (engine === 'code') loadMonaco().catch(() => { }); }
   return { has: p => docs.some(d => d.path === p), show, add };
 }
 

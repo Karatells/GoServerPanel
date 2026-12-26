@@ -576,7 +576,7 @@ function fmPane(sh, second) {
       { label: 'Дублировать', run: async () => { await fmOp({ action: 'copy', paths: paths(es), dest: path }); clear(); } },
       one && { label: 'Переименовать', key: fine ? 'F2' : '', run: () => rename(one) }, '-',
       sh.other(pane) ? { label: 'Копировать в другую панель', key: fine ? 'F5' : '', run: () => { chooseAll(es); return across('copy'); } } : null, sh.other(pane) ? { label: 'Перенести в другую панель', key: fine ? 'F6' : '', run: () => { chooseAll(es); return across('move'); } } : null, sh.other(pane) ? '-' : null,
-      one && one.is_dir && !one.broken ? sh.favItem(full(one)) : null, one && one.is_dir && !one.broken ? { label: 'Искать здесь…', icon: 'search', run: () => fmSearch(sh, pane, full(one)) } : null,
+      one && one.is_dir && !one.broken ? sh.favItem(full(one)) : null, one && one.is_dir && !one.broken ? { label: 'Искать здесь…', icon: 'search', run: () => fmSearch(sh, pane, full(one)) } : null, one && one.is_dir && !one.broken && fmCanFolder() ? { label: 'Открыть папку в VS Code', icon: 'code', run: () => fmEditFolder(full(one), sh.conf) } : null,
       es.every(fmIsArchive) ? { label: 'Распаковать…', icon: 'archive', run: () => fmUnpack(paths(es), path, null, clear) } : null, { label: 'Создать архив…', icon: 'archive', run: () => fmPack(paths(es), path, clear) }, '-',
       { label: 'Права и владелец', run: () => perms(es) }, one && { label: 'Свойства', run: () => props(one) }, '-',
       { label: 'Удалить', icon: 'trash', danger: true, key: fine ? 'Del' : '', run: () => remove(es) }], at);
@@ -621,7 +621,7 @@ function fmPane(sh, second) {
     if (touch) return; // долгое нажатие выделяет
     const r = at(e);
     if (r && r.e.root) return;
-    if (!r) { if (path) fmMenu('', [sh.favItem(path), '-', { label: 'Вставить', key: 'Ctrl V', disabled: !fmClip.get(), run: paste }, '-', ...createItems()], { x: e.clientX, y: e.clientY }); return; }
+    if (!r) { if (path) fmMenu('', [fmCanFolder() ? { label: 'Открыть папку в VS Code', icon: 'code', run: () => fmEditFolder(path, sh.conf) } : null, sh.favItem(path), '-', { label: 'Вставить', key: 'Ctrl V', disabled: !fmClip.get(), run: paste }, '-', ...createItems()], { x: e.clientX, y: e.clientY }); return; }
     if (!sel.has(r.e.name)) { sel = new Set([r.e.name]); anchor = cursor = r.i; paint(); }
     entryMenu(chosen(), { x: e.clientX, y: e.clientY });
   });

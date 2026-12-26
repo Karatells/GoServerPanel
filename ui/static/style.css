@@ -458,6 +458,8 @@ main.fm-main:has(.fm-body.two) { padding-bottom: 16px; }
 .ide-host .ed { flex: 1; height: auto; min-height: 0; resize: none; border-radius: 0; border-width: 1px 0; background: var(--panel); }
 .ide-host .ed-search { margin: 6px 10px; } .ide-host .ed-keys { margin: 6px 10px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; } .ide-host .ed-keys button { flex: none; } .ide-host .ed-hint { margin: 0 10px; } .ide-host .ed-hint:empty { display: none; }
 .ide-wait { padding: 20px; }
+.ide-host > .ide-empty { align-items: center; justify-content: center; gap: 10px; padding: 20px; text-align: center; } .ide-empty p { margin: 0; } .ide.side .ide-empty button:first-child { display: none; }
+@media (max-width: 1099px) { .fm-code span { display: none; } }
 .ide-foot { display: flex; justify-content: space-between; gap: 14px; padding: 4px 12px; background: var(--panel); border-top: 1px solid var(--border); } .ide-foot span { min-width: 0; } .ide-info { flex: none; white-space: nowrap; }
 .ide-say { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 12px; background: var(--accent-soft); max-height: 30vh; overflow: auto; } .ide-say.bad { background: color-mix(in srgb, var(--err) 12%, var(--panel)); } .ide-say .row { flex: none; flex-wrap: nowrap; }
 .ide-diff { height: 62vh; }

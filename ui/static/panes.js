@@ -67,8 +67,9 @@ async function pageFiles(main, _sub, rest) {
   const twoBtn = ib('split', 'Две панели', guard(async () => { fmPrefs.set({ two: !fmPrefs.get().two }); await layout(); }), 'fm-two-btn');
   const upBtn = h('button', { class: 'primary fm-wide', onclick: () => pickFiles.click() }, icon('upload', 16), 'Загрузить');
   const newBtn = h('button', { class: 'fm-wide', onclick: e => createMenu(e.currentTarget) }, icon('plus', 16), 'Создать');
+  const codeBtn = h('button', { class: 'fm-wide fm-code', title: 'Открыть эту папку в VS Code', 'aria-label': 'Открыть эту папку в VS Code', onclick: () => fmEditFolder(sh.active.path, sh.conf) }, icon('code', 16), h('span', {}, 'Открыть в VS Code'));
   const fab = h('button', { class: 'primary fm-fab', 'aria-label': 'Добавить', onclick: e => createMenu(e.currentTarget, true) }, icon('plus', 24));
-  const ph = pageHead('Файлы', '', treeBtn, twoBtn, ib('trash', 'Корзина', () => goTo('files/' + FM_TRASH)), ib('sliders', 'Вид и настройки', e => viewMenu(e.currentTarget)), newBtn, upBtn);
+  const ph = pageHead('Файлы', '', treeBtn, twoBtn, ib('trash', 'Корзина', () => goTo('files/' + FM_TRASH)), ib('sliders', 'Вид и настройки', e => viewMenu(e.currentTarget)), codeBtn, newBtn, upBtn);
   ph.classList.add('fm-page-h');
   const favs = h('div', { class: 'fm-favs' }), treeBox = h('div', {});
   const nav = h('aside', { class: 'fm-nav', 'aria-label': 'Каталоги' }, favs, h('div', { class: 'fm-nav-t' }, 'Каталоги'), treeBox);
@@ -79,7 +80,7 @@ async function pageFiles(main, _sub, rest) {
   main.classList.add('fm-main');
   sh.dropzone(nav);
 
-  const buttons = () => { for (const b of [upBtn, newBtn, fab]) b.classList.toggle('hidden', sh.trash || !sh.active.path); };
+  const buttons = () => { for (const b of [upBtn, newBtn, fab]) b.classList.toggle('hidden', sh.trash || !sh.active.path); codeBtn.classList.toggle('hidden', sh.trash || !sh.active.path || !fmCanFolder()); };
   function createMenu(el, all) {
     const r = el.getBoundingClientRect();
     fmMenu('Добавить', [all && { label: 'Загрузить файлы', icon: 'upload', run: () => pickFiles.click() }, all && !fine && { label: 'Сделать фото', icon: 'image', run: () => pickPhoto.click() }, ...sh.active.createItems()], all ? { x: r.right - 240, y: r.top - 240 } : fmUnder(el));
