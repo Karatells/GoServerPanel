@@ -90,7 +90,7 @@ func names(paths []string) string {
 func (a *App) handleFilesList(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Query().Get("path")
 	prefs := a.filesPrefs()
-	out := map[string]any{"path": "", "roots": a.Files.Roots, "entries": []files.Entry{}, "trash": !prefs.TrashOff, "trash_days": prefs.Days(), "web_user": a.Cfg.WebUser}
+	out := map[string]any{"path": "", "roots": a.Files.Roots, "entries": []files.Entry{}, "trash": !prefs.TrashOff, "trash_days": prefs.Days(), "web_user": a.Cfg.WebUser, "nginx_dir": a.Nginx.ConfDir()}
 	if p != "" {
 		ents, truncated, err := a.Files.List(p)
 		if err != nil {
@@ -119,20 +119,20 @@ func (a *App) handleFilesStat(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleFilesRead(w http.ResponseWriter, r *http.Request) {
-	s, tag, err := a.Files.Read(r.URL.Query().Get("path"))
+	s, enc, tag, err := a.Files.Read(r.URL.Query().Get("path"))
 	if err != nil {
 		fail(w, 400, fileErr(err))
 		return
 	}
-	writeJSON(w, 200, map[string]any{"content": s, "etag": tag})
+	writeJSON(w, 200, map[string]any{"content": s, "encoding": enc, "etag": tag})
 }
 
 func (a *App) handleFilesWrite(w http.ResponseWriter, r *http.Request) {
-	var in struct{ Path, Content, Etag string }
+	var in struct{ Path, Content, Encoding, Etag string }
 	if !decodeMax(w, r, &in, 3*files.MaxEdit) { // в JSON текст длиннее исходного
 		return
 	}
-	tag, err := a.Files.Write(in.Path, in.Content, in.Etag)
+	tag, err := a.Files.Write(in.Path, in.Content, in.Encoding, in.Etag)
 	if err != nil {
 		filesFail(w, err)
 		return
@@ -226,6 +226,63 @@ func (a *App) handleFilesOp(w http.ResponseWriter, r *http.Request) {
 		return err
 	})
 	writeJSON(w, 200, map[string]any{"job": j.ID})
+}
+
+// ---------- просмотр ----------
+
+func (a *App) handleFilesTail(w http.ResponseWriter, r *http.Request) {
+	from, err := strconv.ParseInt(r.URL.Query().Get("from"), 10, 64)
+	if err != nil {
+		from = -1
+	}
+	t, err := a.Files.Tail(r.URL.Query().Get("path"), from, 1000)
+	if err != nil {
+		fail(w, 400, fileErr(err))
+		return
+	}
+	writeJSON(w, 200, t)
+}
+
+func (a *App) handleFilesCheck(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Content string }
+	if !decodeMax(w, r, &in, 3*files.MaxEdit) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	p, err := files.CheckPHP(ctx, in.Content)
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"problem": p})
+}
+
+// handleFilesView показывает картинки, звук, видео и PDF. Тип берётся из списка, а не из содержимого,
+// и страница изолируется: даже SVG со скриптом не получит доступа к панели.
+func (a *App) handleFilesView(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Query().Get("path")
+	ctype := files.ViewTypes[strings.ToLower(filepath.Ext(p))]
+	if ctype == "" {
+		fail(w, 400, "этот тип файлов в панели не показывается — скачайте его")
+		return
+	}
+	f, st, err := a.Files.Open(p)
+	if err != nil {
+		fail(w, 400, fileErr(err))
+		return
+	}
+	defer f.Close()
+	h := w.Header()
+	h.Set("Content-Type", ctype)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Cache-Control", "private, no-cache")
+	if ctype == "application/pdf" {
+		h.Del("Content-Security-Policy") // встроенный просмотрщик PDF с ограничениями не запускается; скриптов страницы в PDF нет
+	} else {
+		h.Set("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'")
+	}
+	http.ServeContent(w, r, "", st.ModTime(), f)
 }
 
 // ---------- архивы ----------

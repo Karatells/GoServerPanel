@@ -339,6 +339,7 @@ const route = () => { const raw = location.hash.slice(1) || 'dashboard', [page, 
 const goTo = hash => { if (location.hash === '#' + hash) renderShell(); else location.hash = hash; };
 
 function renderShell() {
+  document.body.classList.remove('logged-out');
   const { page: cur, sub, rest } = route();
   const visible = NAV.filter(s => !s.admin || isAdmin()).map(s => ({ ...s, tabs: s.tabs.filter(t => !t[3] || isAdmin()) }));
   const section = visible.find(s => s.tabs.some(t => t[0] === cur)) || visible[0];
@@ -416,6 +417,7 @@ document.addEventListener('keydown', e => {
 });
 
 function renderLogin(needTotp) {
+  document.body.classList.add('logged-out'); // редактор прячется, но несохранённый текст в нём остаётся
   cleanups.forEach(f => f()); cleanups = [];
   document.querySelectorAll('.overlay').forEach(e => e.remove());
   const err = h('div', { class: 'err-box', style: 'display:none' });

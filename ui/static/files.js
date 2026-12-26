@@ -469,7 +469,8 @@ async function pageFiles(main, _sub, rest) {
     document.title = (path ? fmBase(path) : 'Файлы') + ' — GoServerPanel';
   }
   const reload = () => path === FM_TRASH ? load(FM_TRASH) : load(path, true);
-  const open = e => { if (e.broken) return toast('Цель ссылки недоступна: ' + e.link, true); if (e.is_dir) goTo(fmHash(full(e))); else if (e.special) props(e); else if (fmIsArchive(e)) fmArchiveView(full(e), path); else edit(e); };
+  const open = e => { if (e.broken) return toast('Цель ссылки недоступна: ' + e.link, true); if (e.is_dir) goTo(fmHash(full(e))); else if (e.special) props(e); else if (fmIsArchive(e)) fmArchiveView(full(e), path); else if (fmMediaKind(e)) fmMedia(view, e, path);
+    else if (isLog(e) || (e.size > 2 << 20 && fmKind(e) !== 'file') || (e.size > 2 << 20 && /^(txt|csv|out)$/.test(fmExt(e.name)))) return fmLog(full(e), e.size <= 2 << 20 ? guard(() => edit(e)) : null); else return edit(e); };
 
   // ---------- действия ----------
   const take = (mode, es) => { fmClip.set({ mode, paths: paths(es) }); sel.clear(); paint(); };
@@ -508,27 +509,9 @@ async function pageFiles(main, _sub, rest) {
     modal('Удалить ' + what + ' навсегда?', h('p', {}, 'Восстановить будет нельзя.'), [{ label: 'Отмена' }, { label: 'Удалить навсегда', primary: true, onclick: run('delete') }]);
   }
   async function edit(e) {
-    const p = full(e);
-    let r;
-    try { r = await api('GET', '/files/read?path=' + encodeURIComponent(p)); } catch (err) { if (!err.data) throw err; return props(e, err.message); }
-    const ta = h('textarea', { spellcheck: 'false', autocapitalize: 'off', class: 'tall code' }); ta.value = r.content;
-    let saved = ta.value;
-    const put = async tag => { const text = ta.value; r.etag = (await api('PUT', '/files/write', { path: p, content: text, etag: tag })).etag; saved = text; toast('Сохранено'); };
-    const save = async () => {
-      try { await put(r.etag); } catch (err) {
-        if (!err.data || !err.data.changed) throw err;
-        modal('Файл изменился', h('p', {}, 'Пока файл был открыт, его изменил кто-то ещё. Перезаписать своей версией или открыть новую? Ваши правки при этом пропадут.'), [{ label: 'Отмена' },
-          { label: 'Открыть новую', onclick: async () => { r = await api('GET', '/files/read?path=' + encodeURIComponent(p)); ta.value = saved = r.content; } }, { label: 'Перезаписать', primary: true, onclick: () => put('') }]);
-      }
-      return false;
-    };
-    ta.addEventListener('keydown', ev => { if ((ev.ctrlKey || ev.metaKey) && ev.code === 'KeyS') { ev.preventDefault(); guard(save)(); } });
-    const m = modal(e.name, h('div', {}, h('p', { class: 'muted small mono wrap' }, p), ta), [{ label: 'Закрыть', onclick: () => {
-      if (ta.value === saved) return true;
-      confirmBox('Закрыть без сохранения?', () => m.close(), 'Закрыть'); return false;
-    } }, { label: 'Сохранить', primary: true, sticky: true, onclick: save }], true);
-    const gone = new MutationObserver(() => { if (!m.el.isConnected) { gone.disconnect(); if (main.isConnected) reload(); } }); gone.observe(document.body, { childList: true });
+    try { await fmEdit(full(e), conf); } catch (err) { if (!err.data) throw err; return props(e, err.message); }
   }
+  const isLog = e => /\.log(\.\d+)?$|(^|_)(access|error)_log$/i.test(e.name);
   async function props(e, why) {
     const p = full(e), body = h('div', {}, 'Считаю…');
     modal(e.name, body, [{ label: 'Закрыть' }, e.is_dir || e.special || e.broken ? null : { label: 'Скачать', primary: true, onclick: () => download([e]) }].filter(Boolean));
@@ -560,7 +543,8 @@ async function pageFiles(main, _sub, rest) {
     if (!es.length) return;
     const one = es.length === 1 && es[0];
     fmMenu(one ? one.name : 'Выбрано ' + es.length, [
-      one && { label: one.is_dir || fmIsArchive(one) ? 'Открыть' : 'Редактировать', icon: one.is_dir ? 'folder' : fmIsArchive(one) ? 'archive' : 'code', key: fine ? 'Enter' : '', run: () => open(one), disabled: one.broken },
+      one && { label: one.is_dir || fmIsArchive(one) || fmMediaKind(one) || isLog(one) ? 'Открыть' : 'Редактировать', icon: one.is_dir ? 'folder' : fmIsArchive(one) ? 'archive' : 'code', key: fine ? 'Enter' : '', run: () => open(one), disabled: one.broken },
+      one && !one.is_dir && !one.special && /\.svg$/i.test(one.name) ? { label: 'Редактировать', icon: 'code', key: fine ? 'F4' : '', run: () => edit(one) } : null, one && !one.is_dir && !fmMediaKind(one) && !fmIsArchive(one) && !isLog(one) && !one.special && !one.broken ? { label: 'Конец файла', run: () => fmLog(full(one)) } : null,
       { label: es.length > 1 || one.is_dir ? 'Скачать архивом' : 'Скачать', run: () => download(es), disabled: one && (one.broken || one.special) },
       one && !main.classList.contains('selecting') ? { label: 'Выделить', run: () => { sel = new Set([one.name]); paint(); } } : null, '-',
       { label: 'Копировать', key: fine ? 'Ctrl C' : '', run: () => take('copy', es) }, { label: 'Вырезать', key: fine ? 'Ctrl X' : '', run: () => take('move', es) },
@@ -687,7 +671,7 @@ async function pageFiles(main, _sub, rest) {
   // ---------- клавиши ----------
   const reveal = i => { const y = list.getBoundingClientRect().top + i * rowH(); if (y < 130) scrollBy(0, y - 130); else if (y + rowH() > innerHeight - 110) scrollBy(0, y + rowH() - innerHeight + 110); rows(); };
   const keys = e => {
-    if (document.querySelector('.overlay') || e.target.closest('input:not([type=checkbox]), textarea, select') || path === FM_TRASH) return;
+    if (document.querySelector('.overlay, .ide') || e.target.closest('input:not([type=checkbox]), textarea, select') || path === FM_TRASH) return;
     const mod = e.ctrlKey || e.metaKey, es = chosen(), go = f => { e.preventDefault(); guard(f)(); };
     if (mod && !e.shiftKey && !e.altKey) {
       if (e.code === 'KeyA' && path) return go(() => { sel = new Set(view.map(x => x.name)); paint(); });
@@ -710,11 +694,11 @@ async function pageFiles(main, _sub, rest) {
     if (e.key === '/' && path) return go(() => filter.focus());
     if (e.key === 'Escape' && sel.size) return go(clear);
   };
-  const pasted = e => { if (path && path !== FM_TRASH && !document.querySelector('.overlay') && e.clipboardData.files.length) fmUploads.add(path, [...e.clipboardData.files].map(file => ({ file, rel: file.name === 'image.png' ? 'снимок-' + new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-') + '.png' : file.name }))); };
+  const pasted = e => { if (path && path !== FM_TRASH && !document.querySelector('.overlay, .ide') && e.clipboardData.files.length) fmUploads.add(path, [...e.clipboardData.files].map(file => ({ file, rel: file.name === 'image.png' ? 'снимок-' + new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-') + '.png' : file.name }))); };
   let raf = 0;
   const scrolled = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; rows(); }); };
   const resized = () => rows(true);
-  const changed = guard(async () => { if (!document.querySelector('.overlay:not(.fm-menu) textarea')) await reload(); });
+  const changed = guard(async () => { if (!document.querySelector('.ide')) await reload(); });
   filter.addEventListener('input', apply);
   filter.addEventListener('keydown', e => { if (e.key === 'Escape') { filter.value = ''; apply(); filter.blur(); } });
   document.addEventListener('keydown', keys); document.addEventListener('paste', pasted);

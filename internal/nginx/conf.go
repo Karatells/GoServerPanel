@@ -343,3 +343,6 @@ func spaces(n int) []string {
 	}
 	return out
 }
+
+// ConfDir — каталог конфигурации nginx.
+func (m *Manager) ConfDir() string { return m.confDir() }

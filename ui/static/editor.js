@@ -131,8 +131,72 @@ function highlightNginx(src, errLine) {
   return out + '\n';
 }
 
+// ---------- подсветка остальных языков ----------
+const HL_WORDS = {
+  php: 'abstract and array as break callable case catch class clone const continue declare default do echo else elseif empty endfor endforeach endif endswitch endwhile enum extends final finally fn for foreach function global goto if implements include include_once instanceof insteadof interface isset list match namespace new null or print private protected public readonly require require_once return static switch throw trait true false try unset use var while xor yield self parent int string bool float void mixed',
+  javascript: 'async await break case catch class const continue debugger default delete do else export extends false finally for from function get if import in instanceof let new null of return set static super switch this throw true try typeof undefined var void while with yield interface type enum implements private public protected readonly as declare namespace string number boolean any',
+  json: 'true false null',
+  css: 'important media supports import keyframes font-face include mixin extend use from to',
+  sql: 'add all alter and as asc auto_increment between by case charset collate column constraint create cross database default delete desc distinct drop else end engine exists false foreign from full group having if in index inner insert int into is join key left like limit lock not null offset on or order outer primary references rename replace right select set table text then to true truncate union unique unlock update use using values varchar view when where with',
+  shell: 'if then else elif fi for while until do done case esac in function return exit export local readonly set unset shift source echo cd test true false trap eval exec',
+  python: 'and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield self',
+  go: 'break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var nil true false string int error bool byte',
+};
+HL_WORDS.typescript = HL_WORDS.javascript; HL_WORDS.scss = HL_WORDS.less = HL_WORDS.css; HL_WORDS.ruby = HL_WORDS.python + ' end module require puts unless';
+for (const k of ['java', 'cpp', 'csharp', 'rust', 'lua', 'perl']) HL_WORDS[k] = HL_WORDS.javascript + ' int char float double struct fn let mut impl pub use local my sub';
+const HL_STR = '"(?:[^"\\\\\\n]|\\\\[^])*"?|\'(?:[^\'\\\\\\n]|\\\\[^])*\'?';
+const hlCache = {};
+// порядок групп: комментарий, строка, переменная, слово, число
+function hlRule(lang) {
+  if (hlCache[lang]) return hlCache[lang];
+  const hash = '#[^\\n]*', slash = '//[^\\n]*|/\\*[^]*?(?:\\*/|$(?![^]))';
+  const com = { php: slash + '|' + hash, css: '/\\*[^]*?(?:\\*/|$(?![^]))', sql: '--[^\\n]*|/\\*[^]*?(?:\\*/|$(?![^]))', shell: '(?<![^\\s;])' + hash, python: hash, ruby: hash, perl: hash, lua: '--[^\\n]*', yaml: '(?<!\\S)' + hash, ini: '^[ \\t]*[#;][^\\n]*', dockerfile: '^' + hash, json: '(?!)' }[lang] || slash;
+  const tpl = ['javascript', 'typescript', 'go'].includes(lang) ? '|`(?:[^`\\\\]|\\\\[^])*`?' : '';
+  const vars = { php: '\\$\\w+', shell: '\\$\\{?[\\w@#?*]+\\}?', scss: '\\$[\\w-]+|--[\\w-]+', css: '--[\\w-]+|#[\\da-fA-F]{3,8}\\b', less: '@[\\w-]+', yaml: '^[ \\t-]*[\\w./"-]+(?=\\s*:(?:\\s|$))', ini: '^[ \\t]*[\\w.-]+(?=\\s*=)|^[ \\t]*\\[[^\\]\\n]*\\]', json: '"(?:[^"\\\\\\n]|\\\\.)*"(?=\\s*:)', perl: '[$@%]\\w+', ruby: '[@:]\\w+', sql: '`[^`\\n]*`' }[lang] || '(?!)';
+  const word = lang === 'css' || lang === 'scss' || lang === 'less' ? '[\\w-]+(?=\\s*:)|@[\\w-]+' : '[A-Za-z_][\\w-]*';
+  // ключ JSON похож на строку, поэтому переменные проверяются раньше строк
+  return hlCache[lang] = { re: new RegExp(`(${com})|(${vars})|(${HL_STR}${tpl})|(${word})|(\\b\\d[\\w.]*)`, 'gm'), words: new Set((HL_WORDS[lang] || '').split(' ')), any: /css|less/.test(lang), low: lang === 'sql' };
+}
+function hlPlain(src, lang) {
+  const r = hlRule(lang);
+  let out = '', at = 0;
+  for (const m of src.matchAll(r.re)) {
+    if (!m[0]) continue;
+    out += escapeHTML(src.slice(at, m.index)); at = m.index + m[0].length;
+    const w = r.low ? m[0].toLowerCase() : m[0];
+    const c = m[1] ? 'c' : m[2] ? 'v' : m[3] ? 's' : m[4] ? (r.any || r.words.has(w) ? 'd' : '') : 'n';
+    const t = escapeHTML(m[0]);
+    out += c ? `<i class="${c}">${t}</i>` : t;
+  }
+  return out + escapeHTML(src.slice(at));
+}
+// HTML с вложенными PHP, стилями и скриптами
+function hlMarkup(src) {
+  const re = /(<!--[^]*?(?:-->|$))|(<\?(?:php\b|=)?[^]*?(?:\?>|$))|(<(script|style)\b[^>]*>)([^]*?)(?=<\/\4|$)|(<\/?[\w:-]+(?:<\?[^]*?\?>|"[^"]*"|'[^']*'|[^>"'])*>?)|(\{[{%#][^]*?[}%#]\})/gi;
+  const tag = t => escapeHTML(t).replace(/^(&lt;\/?[\w:-]+)|("[^"]*"|'[^']*')/g, (x, a, b) => a ? `<i class="d">${a}</i>` : `<i class="s">${b}</i>`);
+  let out = '', at = 0;
+  for (const m of src.matchAll(re)) {
+    out += escapeHTML(src.slice(at, m.index)); at = m.index + m[0].length;
+    if (m[1]) out += `<i class="c">${escapeHTML(m[1])}</i>`;
+    else if (m[2]) out += /^<\?xml/.test(m[2]) ? `<i class="c">${escapeHTML(m[2])}</i>` : hlPlain(m[2], 'php');
+    else if (m[3]) out += tag(m[3]) + hlPlain(m[5], m[4].toLowerCase() === 'style' ? 'css' : 'javascript');
+    else if (m[6]) out += tag(m[6]);
+    else out += `<i class="v">${escapeHTML(m[7])}</i>`;
+  }
+  return out + escapeHTML(src.slice(at));
+}
+const hlMarkdown = src => escapeHTML(src).replace(/^(#{1,6} .*)$|(```[^]*?(?:```|$(?![^])))|(`[^`\n]+`)|(\*\*[^*\n]+\*\*)/gm, (x, a, b, c, d) => `<i class="${a || d ? 'd' : 's'}">${x}</i>`);
+function highlightCode(src, lang, errLine) {
+  if (lang === 'nginx') return highlightNginx(src, errLine);
+  let out = lang === 'plaintext' ? escapeHTML(src) : ['php', 'html', 'xml', 'twig'].includes(lang) ? hlMarkup(src) : lang === 'markdown' ? hlMarkdown(src) : hlPlain(src, lang);
+  if (errLine) { // отдельный слой: разметка многострочных элементов не должна рваться
+    out = `<b class="hl-err" style="top:calc(8px + ${errLine - 1} * 1lh)"></b>` + out;
+  }
+  return out + '\n';
+}
+
 // codeEditor: textarea с подсветкой. draftKey — под каким именем хранить несохранённое в браузере.
-function codeEditor(text, { tall, draftKey, onInclude } = {}) {
+function codeEditor(text, { tall, draftKey, onInclude, lang = 'nginx' } = {}) {
   const ta = h('textarea', { spellcheck: 'false', class: 'code', wrap: 'off', autocapitalize: 'none', autocomplete: 'off', 'aria-label': 'Текст конфигурации' });
   const pre = h('pre', { class: 'hl', 'aria-hidden': 'true' }), nums = h('pre', { class: 'nums', 'aria-hidden': 'true' });
   const hint = h('div', { class: 'ed-hint muted small' }), restored = h('div');
@@ -143,19 +207,19 @@ function codeEditor(text, { tall, draftKey, onInclude } = {}) {
     const n = ta.value.split('\n').length;
     if (n !== shown) { shown = n; nums.textContent = Array.from({ length: n }, (_, i) => i + 1).join('\n'); }
     wrap.classList.toggle('plain', big());
-    pre.innerHTML = big() ? '' : highlightNginx(ta.value, errLine);
+    pre.innerHTML = big() ? '' : highlightCode(ta.value, lang, errLine);
     sync();
   };
   const sync = () => { pre.scrollTop = ta.scrollTop; pre.scrollLeft = ta.scrollLeft; nums.scrollTop = ta.scrollTop; };
   const lineAt = () => { const before = ta.value.slice(0, ta.selectionStart).split('\n').length - 1; return ta.value.split('\n')[before] || ''; };
   const word = () => /[A-Za-z_]*$/.exec(ta.value.slice(0, ta.selectionStart))[0];
-  const matches = () => { const w = word(); return w.length > 1 ? Object.keys(NGX_HINTS).filter(k => k.startsWith(w) && k !== w).slice(0, 8) : []; };
+  const matches = () => { const w = word(); return lang === 'nginx' && w.length > 1 ? Object.keys(NGX_HINTS).filter(k => k.startsWith(w) && k !== w).slice(0, 8) : []; };
   const complete = name => { const w = word(); ta.setRangeText(name, ta.selectionStart - w.length, ta.selectionStart, 'end'); ta.focus(); changed(); };
   const context = () => {
     const line = lineAt().trim(), name = line.split(/[\s{;]/)[0], list = matches(), inc = /^include\s+([^;]+);/.exec(line);
     hint.replaceChildren(
       list.length ? h('span', {}, 'Дополнить (Tab): ', list.map(k => h('button', { class: 'sm', title: NGX_HINTS[k], onclick: () => complete(k) }, k)))
-        : NGX_HINTS[name] ? h('span', {}, h('b', { class: 'mono' }, name), ' — ' + NGX_HINTS[name]) : '',
+        : lang === 'nginx' && NGX_HINTS[name] ? h('span', {}, h('b', { class: 'mono' }, name), ' — ' + NGX_HINTS[name]) : '',
       inc && onInclude ? h('button', { class: 'sm', onclick: () => onInclude(inc[1].replace(/["']/g, '')) }, 'Открыть ' + inc[1]) : '');
   };
   const store = () => { if (draftKey) { try { ta.value === orig ? localStorage.removeItem(draftKey) : localStorage.setItem(draftKey, ta.value); } catch (e) { /* нет места */ } } };
@@ -172,7 +236,7 @@ function codeEditor(text, { tall, draftKey, onInclude } = {}) {
       if (list.length) return complete(list[0]);
       if (e.key === 'Tab') { ta.setRangeText('    ', ta.selectionStart, ta.selectionEnd, 'end'); changed(); }
     } else if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) {
-      const line = ta.value.slice(0, ta.selectionStart).split('\n').pop(), indent = /^\s*/.exec(line)[0] + (/\{\s*$/.test(line) ? '    ' : '');
+      const line = ta.value.slice(0, ta.selectionStart).split('\n').pop(), indent = /^\s*/.exec(line)[0] + (/[{(\[]\s*$/.test(line) ? '    ' : '');
       e.preventDefault(); ta.setRangeText('\n' + indent, ta.selectionStart, ta.selectionEnd, 'end'); changed();
     }
   });
@@ -200,7 +264,7 @@ function codeEditor(text, { tall, draftKey, onInclude } = {}) {
     changed(); next();
   };
   const searchBar = h('details', { class: 'ed-search' }, h('summary', {}, 'Поиск и замена'), h('div', { class: 'row' }, find, h('button', { class: 'sm', onclick: next }, 'Дальше'), repl, h('button', { class: 'sm', onclick: replace(false) }, 'Заменить'), h('button', { class: 'sm', onclick: replace(true) }, 'Заменить все'), found));
-  const keys = h('div', { class: 'ed-keys' }, ['{', '}', ';', '$', 'Tab', '#', '"'].map(k => h('button', { class: 'sm', onmousedown: e => e.preventDefault(), onclick: () => { ta.setRangeText(k === 'Tab' ? '    ' : k, ta.selectionStart, ta.selectionEnd, 'end'); ta.focus(); changed(); } }, k)));
+  const keys = h('div', { class: 'ed-keys' }, (lang === 'nginx' ? ['{', '}', ';', '$', 'Tab', '#', '"'] : ['Tab', '{', '}', '(', ')', '[', ']', '<', '>', ';', '$', '=', '"', "'", '/', '#']).map(k => h('button', { class: 'sm', onmousedown: e => e.preventDefault(), onclick: () => { ta.setRangeText(k === 'Tab' ? '    ' : k, ta.selectionStart, ta.selectionEnd, 'end'); ta.focus(); changed(); } }, k)));
   const wrap = h('div', { class: 'ed' + (tall ? ' tall' : '') }, nums, h('div', { class: 'ed-body' }, pre, ta));
   if (draftKey) {
     let saved = null;

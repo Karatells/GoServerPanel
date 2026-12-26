@@ -30,10 +30,10 @@ func TestTraversalAndSymlinks(t *testing.T) {
 	}
 	m := New([]string{root})
 
-	if _, err := m.Write(filepath.Join(root, "a.txt"), "hello", ""); err != nil {
+	if _, err := m.Write(filepath.Join(root, "a.txt"), "hello", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if s, _, err := m.Read(filepath.Join(root, "a.txt")); err != nil || s != "hello" {
+	if s, _, _, err := m.Read(filepath.Join(root, "a.txt")); err != nil || s != "hello" {
 		t.Fatalf("read: %q %v", s, err)
 	}
 	for _, p := range []string{
@@ -43,10 +43,10 @@ func TestTraversalAndSymlinks(t *testing.T) {
 		"relative/path",
 		"/etc/passwd",
 	} {
-		if _, _, err := m.Read(p); err == nil {
+		if _, _, _, err := m.Read(p); err == nil {
 			t.Errorf("read %q must be denied", p)
 		}
-		if _, err := m.Write(p, "x", ""); err == nil {
+		if _, err := m.Write(p, "x", "", ""); err == nil {
 			t.Errorf("write %q must be denied", p)
 		}
 	}
@@ -73,7 +73,7 @@ func TestSymlinks(t *testing.T) {
 	if err := os.Symlink(filepath.Join(out, "new.txt"), dangling); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.Write(dangling, "x", ""); err == nil {
+	if _, err := m.Write(dangling, "x", "", ""); err == nil {
 		t.Error("write through dangling symlink must fail")
 	}
 	if _, err := os.Stat(filepath.Join(out, "new.txt")); err == nil {

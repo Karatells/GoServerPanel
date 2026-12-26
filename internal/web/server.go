@@ -30,6 +30,7 @@ import (
 	"goserverpanel/internal/system"
 	"goserverpanel/internal/update"
 	"goserverpanel/internal/ws"
+	"goserverpanel/ui"
 )
 
 type App struct {
@@ -207,7 +208,7 @@ func (a *App) secure(next http.Handler) http.Handler {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "no-referrer")
-		h.Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'")
+		h.Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'")
 		if r.TLS != nil {
 			h.Set("Strict-Transport-Security", "max-age=31536000")
 		}
@@ -464,6 +465,9 @@ func (a *App) Handler() http.Handler {
 	r("POST /api/files/create", lvlAdmin, a.handleFilesCreate)
 	r("POST /api/files/rename", lvlAdmin, a.handleFilesRename)
 	r("POST /api/files/op", lvlAdmin, a.handleFilesOp)
+	r("GET /api/files/tail", lvlAdmin, a.handleFilesTail)
+	r("GET /api/files/view", lvlAdmin, a.handleFilesView)
+	r("POST /api/files/check", lvlAdmin, a.handleFilesCheck)
 	r("GET /api/files/archive", lvlAdmin, a.handleArchiveList)
 	r("GET /api/files/archive/tools", lvlAdmin, a.handleArchiveTools)
 	r("POST /api/files/archive/install", lvlAdmin, a.handleArchiveInstall)
@@ -484,6 +488,7 @@ func (a *App) Handler() http.Handler {
 	r("PUT /api/files/settings", lvlAdmin, a.handleFilesSettings)
 
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { fail(w, 404, "не найдено") })
+	mux.HandleFunc("GET /monaco/{ver}/{path...}", ui.Monaco)
 	mux.Handle("/", http.FileServer(http.FS(a.UI)))
 	return a.secure(mux)
 }

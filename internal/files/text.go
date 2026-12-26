@@ -29,28 +29,31 @@ func tmpName() string {
 	return tmpPrefix + hex.EncodeToString(b)
 }
 
-func (m *Manager) Read(p string) (content, tag string, err error) {
+// Read возвращает текст в UTF-8, исходную кодировку и отпечаток версии.
+func (m *Manager) Read(p string) (content, enc, tag string, err error) {
 	f, st, err := m.Open(p)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	defer f.Close()
 	if st.Size() > MaxEdit {
-		return "", "", fmt.Errorf("файл больше %d МБ — скачайте его", MaxEdit>>20)
+		return "", "", "", fmt.Errorf("файл больше %d МБ — скачайте его", MaxEdit>>20)
 	}
 	b, err := io.ReadAll(io.LimitReader(f, MaxEdit+1))
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
-	if bytes.IndexByte(b, 0) >= 0 {
-		return "", "", errors.New("двоичный файл нельзя редактировать — скачайте его")
-	}
-	return string(b), etag(st), nil
+	content, enc, err = decodeText(b)
+	return content, enc, etag(st), err
 }
 
 // Write сохраняет файл атомарно, не меняя владельца и прав. Непустой tag — отпечаток прочитанной версии.
-func (m *Manager) Write(p, content, tag string) (string, error) {
-	if len(content) > MaxEdit {
+func (m *Manager) Write(p, content, enc, tag string) (string, error) {
+	data, err := encodeText(content, enc)
+	if err != nil {
+		return "", err
+	}
+	if len(data) > MaxEdit {
 		return "", errors.New("слишком большой файл")
 	}
 	l, err := m.at(p)
@@ -63,7 +66,7 @@ func (m *Manager) Write(p, content, tag string) (string, error) {
 			return "", ErrChanged
 		}
 	}
-	if err := put(l, bytes.NewReader([]byte(content)), 0o644, nil); err != nil {
+	if err := put(l, bytes.NewReader(data), 0o644, nil); err != nil {
 		return "", err
 	}
 	st, err := l.lstat()

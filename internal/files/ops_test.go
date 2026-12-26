@@ -313,7 +313,7 @@ func TestForeignTrashIsIgnored(t *testing.T) {
 	if ents, _, _ := b.m.List(b.root); len(ents) != 0 {
 		t.Errorf("служебный каталог виден: %+v", ents)
 	}
-	if _, _, err := b.m.Read(b.p(trashName + "/0123456789abcdef/item")); err == nil {
+	if _, _, _, err := b.m.Read(b.p(trashName + "/0123456789abcdef/item")); err == nil {
 		t.Error("служебный каталог доступен")
 	}
 }
@@ -322,18 +322,18 @@ func TestEditConflict(t *testing.T) {
 	b := newBox(t)
 	p := b.put("a.php", "1")
 	_ = os.Chmod(p, 0o640)
-	_, tag, err := b.m.Read(p)
+	_, _, tag, err := b.m.Read(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	next, err := b.m.Write(p, "22", tag)
+	next, err := b.m.Write(p, "22", "", tag)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.m.Write(p, "333", tag); !errors.Is(err, ErrChanged) {
+	if _, err := b.m.Write(p, "333", "", tag); !errors.Is(err, ErrChanged) {
 		t.Errorf("чужая правка затёрта: %v", err)
 	}
-	if _, err := b.m.Write(p, "333", next); err != nil {
+	if _, err := b.m.Write(p, "333", "", next); err != nil {
 		t.Error(err)
 	}
 	if st, _ := os.Stat(p); st.Mode().Perm() != 0o640 {
