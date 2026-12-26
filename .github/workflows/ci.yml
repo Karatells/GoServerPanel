@@ -42,7 +42,9 @@ jobs:
         run: |
           mkdir -m 777 /tmp/sock
           if [ "${{ matrix.db }}" = mysql ]; then
-            docker run -d --name db -v /tmp/sock:/sock -e MYSQL_ALLOW_EMPTY_PASSWORD=1 ${{ matrix.image }} --socket=/sock/db.sock
+            # каталоги данных и журнала должны быть видны тестам по тем же путям
+            mkdir /tmp/dbdata
+            docker run -d --name db -v /tmp:/tmp -e MYSQL_ALLOW_EMPTY_PASSWORD=1 ${{ matrix.image }} --socket=/tmp/sock/db.sock --datadir=/tmp/dbdata
             echo DBX_MYSQL=/tmp/sock/db.sock >> "$GITHUB_ENV"
             for _ in $(seq 60); do docker logs db 2>&1 | grep -q 'port: 3306' && [ -S /tmp/sock/db.sock ] && break; sleep 1; done
           else
